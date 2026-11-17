@@ -31,6 +31,9 @@ context-evaluate-retrieval = "context_server.evaluation:main"
 context-backup = "context_server.backup:backup_main"
 context-restore = "context_server.backup:restore_main"
 context-reindex = "context_server.reindex:reindex_main"
+context-setup = "context_server.client_setup:setup_main"
+context-auth-headers = "context_server.client_setup:auth_headers_main"
+context-copilot-proxy = "context_server.client_setup:copilot_proxy_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/context_server"]

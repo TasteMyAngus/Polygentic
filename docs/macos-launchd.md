@@ -10,6 +10,58 @@ available in the user's login session; it does not establish that the service st
 login or remains available after logout. Validate startup, restart, sleep/wake, and recovery
 on the intended Mac mini before relying on it.
 
+## One-command client setup
+
+Install the project in its stable virtual environment and ensure Codex CLI is available on
+`PATH`. Run:
+
+```sh
+.venv/bin/context-setup codex --rotate
+```
+
+The command configures Codex's HTTP MCP server with a local auth-header helper, stores the
+client token and server digest under `~/.config/polygentic` with owner-only permissions,
+installs the LaunchAgent, and starts it. It binds only to loopback. Use `--rotate` only when
+the server already has a Codex digest but the corresponding private client token is absent;
+rotation replaces the old token. Re-running without `--rotate` is safe when setup is
+already complete. This installs and starts a persistent user service, so run it only when
+you intend to enable that service.
+
+After the LaunchAgent is installed, Claude Code CLI can use the same local server. Ensure
+`claude` is available on `PATH`, then run:
+
+```sh
+.venv/bin/context-setup claude
+```
+
+This adds Claude Code's user-scoped HTTP MCP entry with a local `headersHelper`, creates a
+separate Claude bearer token in the protected configuration directory, and restarts the
+LaunchAgent so the server loads that credential. The raw token is not stored in Claude's
+MCP configuration. The user-scoped server has also completed a reported tool round-trip
+in Claude Code Desktop's Code tab. The hosted `claude.ai` connector is separate and
+requires a reachable external endpoint.
+
+For GitHub Copilot CLI, with `copilot` available on `PATH`, run:
+
+```sh
+.venv/bin/context-setup copilot
+```
+
+This preserves unrelated entries in Copilot's user-level `mcp-config.json` and adds a
+local stdio adapter, `context-copilot-proxy`, that forwards calls to the loopback HTTP
+server. It reads a separate protected Copilot token at startup; neither the token nor an
+authorization header is stored in Copilot's MCP configuration. `COPILOT_HOME` is respected.
+The installed project and environment must remain at their configured paths.
+This does not configure VS Code Copilot or the cloud agent. Copilot CLI also needs its
+own supported GitHub sign-in; use `copilot login --device-code` if necessary. A classic
+GitHub PAT is not supported. The adapter's authenticated `whoami` and `echo` have passed;
+the AI-driven CLI check remains blocked by sign-in.
+
+Each setup command waits up to 30 seconds for an authenticated MCP `whoami` response
+matching the configured provider after launchd startup or restart. Registration with
+launchd is not sufficient: setup exits with an error if authenticated readiness fails.
+Re-running setup without `--rotate` retains the existing client token.
+
 ## Prepare
 
 Use a stable installation path with the project environment and console script installed.

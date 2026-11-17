@@ -26,6 +26,13 @@ key from the conversation, endpoint, provider, and workspace. Repeating `init` w
 same scope recovers the same key; using a different endpoint, provider, or workspace fails
 instead of silently selecting or creating another session.
 
+Actual Codex and Claude CLI fresh-process recovery was checked with synthetic sessions:
+each new process found its unique test label with `list_sessions`, called `resume_session`,
+and retrieved the other provider's note without receiving a session ID in its prompt.
+This verifies the explicit recovery protocol, not automatic instruction installation or
+automatic recovery in an arbitrary new chat. Prefer the local mapping below for normal
+use; ambiguous labels must not silently select a session.
+
 ## Start or recover a conversation
 
 First call `whoami` in the authenticated MCP connection and use its returned provider ID.

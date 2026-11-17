@@ -11,7 +11,10 @@ revisioned text records, local embeddings, hybrid retrieval, typed task checkpoi
 bounded context assembly. The real embedding model has passed a local retrieval smoke test;
 an automated MCP client recovered local state across a real server-process restart.
 Exact-session shared/project spaces and SQLite backup/restore are also implemented.
-Client-specific recovery and production deployment still need validation; see the
+Embedding model identity and safe database reindexing are supported; a real-model
+reindex/restore CLI round-trip passed locally.
+Codex and Claude CLI fresh-process logical-session recovery has passed with synthetic
+records; automatic recovery instructions and production deployment still need validation. See the
 [macOS LaunchAgent guide](docs/macos-launchd.md) for a local service template and its limits.
 
 The user provisionally accepted Gate 0 for proceeding on 2026-11-16, with the
@@ -49,24 +52,64 @@ uv export --locked --extra dev --no-emit-project --no-hashes --no-header \
 Create a credentials JSON file outside the repository. The server stores only SHA-256
 digests of high-entropy bearer tokens, not the bearer tokens themselves.
 
-### macOS
+### macOS Codex CLI setup
 
-For local testing, generate a token and digest in your terminal without writing the token
-to disk. Keep the token private; do not paste it into chat or commit it.
-
-```sh
-token=$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')
-digest=$(printf '%s' "$token" | .venv/bin/python -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-printf 'Token digest: %s\n' "$digest"
-```
-
-The token remains in the current shell variable for configuring the client. Store the
-digest in a credentials JSON file as described below, then restrict and use that file:
+With the project installed in `.venv` and Codex CLI available on `PATH`, run:
 
 ```sh
-chmod 600 /path/to/private/credentials.json
-CONTEXT_SERVER_CREDENTIALS_FILE=/path/to/private/credentials.json .venv/bin/context-server
+.venv/bin/context-setup codex --rotate
 ```
+
+This configures Codex to retrieve its bearer token through a protected local helper,
+creates the loopback-only macOS LaunchAgent, and starts it. The raw token stays in an
+owner-only file under `~/.config/polygentic`; it is not printed or written to Codex's
+configuration. Use `--rotate` when an existing server digest has no corresponding private
+client token, as in a first setup after manual credential configuration. Later runs are
+idempotent and should omit `--rotate`; rotating replaces the prior token. See the
+[macOS LaunchAgent guide](docs/macos-launchd.md) for what the command installs.
+
+### macOS Claude Code CLI setup
+
+After Codex setup has installed the LaunchAgent, with Claude Code available on `PATH`, run:
+
+```sh
+.venv/bin/context-setup claude
+```
+
+This adds a user-scoped HTTP MCP server to Claude Code and uses a provider-specific token
+through its local `headersHelper`. The token stays in the owner-only Polygentic config
+directory, not in Claude's MCP configuration. The command restarts the existing
+loopback-only LaunchAgent so it loads the Claude credential. The user-reported Claude Code
+Desktop Code-tab round trip also succeeded with this local server. The hosted `claude.ai`
+connector is separate and has not been verified with persistent access.
+
+### macOS Copilot CLI setup
+
+After the LaunchAgent is installed, with GitHub Copilot CLI available on `PATH`, run:
+
+```sh
+.venv/bin/context-setup copilot
+```
+
+This adds a user-scoped server to `~/.copilot/mcp-config.json` (or under `COPILOT_HOME`).
+A local stdio adapter forwards MCP calls to the loopback HTTP service, reading a separate
+Copilot token from the owner-only Polygentic configuration directory. The raw token is
+never written to Copilot's MCP configuration or passed as a command argument. Existing
+unrelated MCP entries are preserved; conflicting Polygentic entries are rejected.
+This configures Copilot CLI, not VS Code Copilot or the cloud agent.
+
+All three setup commands wait for an authenticated `whoami` response with the expected
+provider after starting or restarting the service. They fail explicitly if readiness is
+not reached within 30 seconds; launchd registration alone is not considered success.
+The installed project and `.venv` must remain at their configured paths.
+
+Copilot's own GitHub sign-in is separate from the local MCP credential. If needed, run
+`copilot login --device-code` and complete the approval yourself. Classic GitHub PATs are
+not supported by Copilot CLI. Local adapter authentication and forwarding have passed,
+but an AI-driven Copilot CLI round trip is blocked until a supported sign-in is available.
+
+For manual local testing or another MCP client, use the lower-level credentials procedure
+below. Do not put the bearer token in an agent-visible file or paste it into chat.
 
 ### Windows PowerShell
 
@@ -85,6 +128,10 @@ uv run context-server
 ```
 
 ### Credentials file
+
+For manual setup, generate a high-entropy token and store only its SHA-256 digest in the
+server credentials file. The automated Codex setup above manages both sides of this
+credential exchange for you.
 
 Create a JSON file such as:
 
@@ -234,7 +281,7 @@ mapping. Revoking the GitHub OAuth app grant itself remains a separate action in
 
 ## Gate 0 status
 
-On macOS, all 67 automated tests pass, including the initial memory service, configuration,
+On macOS, all 97 automated tests pass, including the initial memory service, configuration,
 and MCP cross-provider workflow tests. A local server process has completed synthetic
 authenticated MCP round trips with Codex, Claude, and Copilot provider credentials.
 Missing/invalid credentials and unexpected Host/Origin headers were rejected. The real
@@ -253,27 +300,38 @@ connector.
 
 | Client | Local Streamable HTTP result | Authentication |
 |---|---|---|
-| Codex CLI 0.169.0 | Discovered and called `whoami` and `echo`; `whoami` returned `codex` on FastMCP 3.4.11 | Bearer token from environment |
-| Codex desktop | Not tested; user assumes compatibility based on the CLI result | Not verified |
-| Claude Code 2.1.311 | Discovered and called `whoami` and `echo`; `whoami` returned `claude` on FastMCP 3.4.11 | Bearer header from environment |
+| Codex CLI 0.169.0 | Actual CLI wrote a synthetic note, read Claude's reply exactly, and recovered its logical session in a fresh CLI process; direct MCP restart and temporary backup/restore passed | Private token file via `http_headers_helper` |
+| Codex in ChatGPT app | User confirms Polygentic is listed; app-originated tool call not tested | Shared Codex MCP config and local helper |
+| Claude Code CLI 2.1.311 | Actual CLI read Codex's synthetic note exactly, wrote a reply, and recovered its logical session in a fresh CLI process; direct MCP restart and temporary backup/restore passed | Private token file via `headersHelper` |
+| Claude Code Desktop Code tab | User-reported `register_session`, `create_space`, `put_context`, hybrid `search_context`, and exact `get_context` round trip succeeded | User-scoped local HTTP MCP server via `headersHelper` |
 | VS Code Copilot | Discovered and called `whoami` and `echo`; `whoami` returned `copilot` on FastMCP 3.4.11 | Temporary bearer header in owner-only workspace MCP config |
-| Claude.ai hosted connector | Discovered, completed OAuth, and called `whoami` (`claude`) and `echo` (`hosted test`, length 11) over HTTPS | GitHub OAuth through a temporary Tailscale Funnel route |
+| GitHub Copilot CLI | User-scoped stdio adapter passed authenticated `whoami` and `echo`; AI-driven CLI test blocked by missing supported GitHub sign-in | Private token file read by `context-copilot-proxy`, forwarding to loopback HTTP |
+| Claude.ai hosted connector | Prior temporary Funnel test succeeded; current hosted route returns HTTP 502 while the route is stopped | GitHub OAuth through a temporary Tailscale Funnel route |
 | GitHub Copilot cloud agent | Deferred; not tested because the account is on Copilot Free | Not verified |
 
-These were isolated synthetic tests with temporary credentials. The Codex test enabled
-automatic approval only for the test server's read-only tools. The tools advertise
-read-only annotations; those hints are not an authorization boundary.
+The earlier client compatibility tests used isolated synthetic data and temporary
+credentials. The Codex and Claude checks used dedicated test records in the local
+production database, and the reported Claude Code Desktop check added the `roundtrip-test`
+space and note; these test records remain there. The tools advertise read-only annotations;
+those hints are not an authorization boundary.
+
+On 2026-11-17, actual Codex and Claude CLI processes completed a bidirectional synthetic
+handoff with exact content and metadata checks. Separate fresh CLI processes discovered
+their unique test-session labels with `list_sessions`, resumed those existing sessions,
+and recovered the opposite provider's note without being supplied session IDs or creating
+replacement sessions. These checks used default session spaces, which are provider-readable,
+not private shared-space membership. The two synthetic sessions and notes remain in the
+local database. Recovery was explicitly prompted; automatic conversation-start recovery
+has not been verified. No desktop UI was controlled.
 
 The Claude hosted-connector test used synthetic echo text and a temporary Funnel route.
 The route was reset and the server stopped after the test; no public server is currently
 exposed. On 2026-11-16, the user accepted Gate 0 provisionally for continued development.
-This records a scope decision, not a pass for the unverified Codex desktop client or
-deferred GitHub Copilot cloud agent. Production Mac mini deployment, upstream GitHub grant
-revocation, production state/key recovery, production launchd recovery, and persistent
-external operation remain unverified. An isolated local LaunchAgent test authenticated
-MCP `whoami` and verified automatic restart on loopback with temporary credentials; the
-test job was unloaded afterward. The local process-restart check used only synthetic data
-and stopped before OAuth approval or any upstream GitHub request. Request-size and
-process-wide rate limits are implemented, but they are not a substitute for upstream DDoS
-protection. Do not enable persistent public access until the remaining deployment checks
-pass.
+This records a scope decision, not a pass for the unverified hosted Claude.ai connector or
+deferred GitHub Copilot cloud agent. The local LaunchAgent is installed and running; an explicit
+restart and temporary backup/restore were verified, but reboot/sleep-wake behavior, routine
+backup scheduling, and key recovery remain unverified. Upstream GitHub grant revocation
+and persistent external operation also remain unverified. The local process-restart checks
+stopped before OAuth approval or any upstream GitHub request. Request-size and process-wide
+rate limits are implemented, but they are not a substitute for upstream DDoS protection.
+Do not enable persistent public access until the remaining deployment checks pass.

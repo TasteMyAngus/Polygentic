@@ -45,6 +45,23 @@ POSIX permission bits, so the checks that depend on them, and the tests covering
 skipped there; confidentiality on Windows rests on the account's own profile ACLs instead.
 `context_server.platform_support` holds every platform branch behind this.
 
+### The interpreter must be able to load SQLite extensions
+
+Vector search is `sqlite-vec`, a loadable SQLite extension, so the Python running this
+project must have been built with `--enable-loadable-sqlite-extensions`. Not every build
+is: the Python preinstalled on GitHub's macOS runner images is not, and neither are some
+other macOS builds. On such an interpreter the server refuses to start with a message
+naming this cause. Check a candidate interpreter before installing against it:
+
+```sh
+python -c "import sqlite3; print(hasattr(sqlite3.connect(':memory:'), 'enable_load_extension'))"
+```
+
+`True` means it will work. `uv`'s managed interpreters have the support, which is why CI
+pins `UV_PYTHON_PREFERENCE=only-managed` rather than using whatever Python a runner image
+carries. This is worth checking on a deployment host before installing the LaunchAgent,
+because `python3` on a Mac may resolve to a build without it.
+
 ## Local development
 
 Requirements: Python 3.12 or 3.13, on macOS, Linux or Windows.

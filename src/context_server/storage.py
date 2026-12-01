@@ -181,6 +181,20 @@ class MemoryDatabase:
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute("PRAGMA busy_timeout = 10000")
+            if not hasattr(self._connection, "enable_load_extension"):
+                # sqlite3.Connection only grows this method when CPython is
+                # built with --enable-loadable-sqlite-extensions. Without it
+                # sqlite-vec cannot load and there is no vector search, so
+                # say which interpreter is at fault rather than letting an
+                # AttributeError surface from the next line. Some macOS
+                # Python builds ship with the support disabled, including the
+                # one preinstalled on GitHub's macOS runner images.
+                raise MemoryStorageError(
+                    "This Python cannot load SQLite extensions, which sqlite-vec needs "
+                    "for vector search. Use an interpreter built with loadable SQLite "
+                    "extension support; check one with: python -c \"import sqlite3; "
+                    "print(hasattr(sqlite3.connect(':memory:'), 'enable_load_extension'))\""
+                )
             self._connection.enable_load_extension(True)
             sqlite_vec.load(self._connection)
             self._connection.enable_load_extension(False)

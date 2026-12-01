@@ -15,6 +15,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Always use uv's own managed interpreters, never one preinstalled on the
+  # runner. The macOS images ship a Python at /usr/local/bin/python3.12 built
+  # without loadable SQLite extension support, which sqlite-vec needs, so
+  # letting uv pick it fails 28 tests with an AttributeError on
+  # enable_load_extension. The Linux and Windows jobs passed only because uv
+  # downloaded a managed build there. Pinning this also keeps the three
+  # platforms on the same interpreter family rather than whatever each image
+  # happens to carry.
+  UV_PYTHON_PREFERENCE: only-managed
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

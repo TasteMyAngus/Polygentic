@@ -63,3 +63,26 @@ jobs:
         # Every test uses a fake embedder, so nothing here downloads a model or
         # reaches the network.
         run: uv run pytest
+
+  ci-complete:
+    # One stable check for branch protection to require. Protection matches
+    # required checks by name, so naming the six matrix jobs directly would
+    # break the rule every time the matrix changes -- adding a Python version
+    # would silently leave the new job unrequired, and removing one would block
+    # every pull request on a check that never reports again. This name holds
+    # still while the matrix underneath it changes.
+    name: ci-complete
+    runs-on: ubuntu-latest
+    needs: test
+    # Run even when the matrix fails, so this reports a definite failure
+    # instead of being skipped. A skipped required check never resolves.
+    if: always()
+    steps:
+      - name: Require every matrix job to have succeeded
+        # needs.test.result is 'success' only if all matrix jobs succeeded; it
+        # is 'failure', 'cancelled' or 'skipped' otherwise. Asserting it
+        # explicitly is what makes this job fail -- without the assertion it
+        # would pass regardless, because `if: always()` means it still runs.
+        run: |
+          echo "test matrix result: ${{ needs.test.result }}"
+          test "${{ needs.test.result }}" = "success"

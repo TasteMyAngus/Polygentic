@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 IS_POSIX = sys.platform != "win32"
-"""True on macOS and Linux, False on Windows.
+"""False on Windows, True on every other platform.
 
 For readability in callers that do not touch a POSIX-only attribute. Use an
 inline ``sys.platform`` comparison when the guarded code does.

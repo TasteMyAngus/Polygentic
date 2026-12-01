@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shlex
 import stat
 import subprocess
 import tomllib
@@ -16,6 +17,8 @@ import pytest
 
 from context_server.client_setup import (
     ClientSetupError,
+    _atomic_write,
+    _claude_server_entry,
     _read_client_token,
     _wait_for_authenticated_server,
     auth_headers_main,
@@ -420,3 +423,59 @@ def test_setup_does_not_succeed_until_authenticated_readiness(
     probe.assert_awaited_once_with(
         _read_client_token(home / f".config/polygentic/client-token-{provider}"), provider
     )
+
+
+def test_atomic_write_fsyncs_the_file_before_replacing_and_the_directory_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin the durability order, which nothing else in the suite asserted.
+
+    Reducing either fsync to a no-op, or moving ``os.replace`` ahead of the
+    file fsync, leaves every other assertion about these files green: the
+    contents are already in the page cache and every reader goes back through
+    the same filesystem. Only the call order distinguishes a durable write from
+    one that merely looks durable.
+    """
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def recording_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def recording_replace(src: str | Path, dst: str | Path) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "replace", recording_replace)
+
+    target = tmp_path / "durable.json"
+    _atomic_write(target, b"{}\n")
+
+    assert target.read_bytes() == b"{}\n"
+    if os.name == "posix":
+        assert events == ["fsync", "replace", "fsync"]
+    else:
+        # fsync_directory is a documented no-op on Windows, which cannot open a
+        # directory as a descriptor. The file fsync and the replace still run.
+        assert events == ["fsync", "replace"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="quoting for a POSIX shell")
+def test_claude_server_entry_quotes_a_helper_path_that_needs_quoting() -> None:
+    """The quoting is invisible on a pytest tmp_path, which needs none.
+
+    Every character in a tmp_path is in ``shlex.quote``'s safe set, so it
+    returns the path unchanged and the headersHelper assertion elsewhere in
+    this file passes with the quoting removed. A path containing a space is
+    what makes the call load-bearing. ``shlex.split`` round-tripping is the
+    property that matters: the client has to recover the original path.
+    """
+    helper = Path("/opt/My Tools/context-auth-headers")
+
+    command = _claude_server_entry(helper)["headersHelper"]
+
+    assert command == "'/opt/My Tools/context-auth-headers' --provider claude"
+    assert shlex.split(command) == [str(helper), "--provider", "claude"]

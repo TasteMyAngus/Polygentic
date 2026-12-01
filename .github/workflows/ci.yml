@@ -96,7 +96,7 @@ jobs:
 
   ci-complete:
     # One stable check for branch protection to require. Protection matches
-    # required checks by name, so naming the six matrix jobs directly would
+    # required checks by name, so naming the matrix jobs directly would
     # break the rule every time the matrix changes -- adding a Python version
     # would silently leave the new job unrequired, and removing one would block
     # every pull request on a check that never reports again. This name holds

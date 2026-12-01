@@ -31,9 +31,12 @@ never put it in a repository or agent-visible instructions.
 The server and every command that works with the local database run on macOS, Linux and
 Windows: `context-server`, `context-session-state`, `context-backup`, `context-restore`,
 `context-reindex` and `context-evaluate-retrieval`. GitHub Actions runs the test suite,
-`ruff check` and `mypy src` on all three operating systems for Python 3.12 and 3.13. The
-type check runs on each one because `mypy` resolves `sys.platform` for the host it runs on,
-so a single-platform run leaves the other platforms' branches unchecked.
+`ruff check` and `mypy src` on all three operating systems: Python 3.12 and 3.13 on Linux
+and Windows, and Python 3.12 on macOS, which is the version the deployment host runs. Only
+one macOS runner is available to this repository at a time, so asking for two gets one of
+them cancelled. The type check runs on every job because `mypy` resolves `sys.platform` for
+the host it runs on, so a single-platform run leaves the other platforms' branches
+unchecked.
 
 Automated client setup is macOS-only. `context-setup` installs a launchd LaunchAgent and
 refuses to run anywhere else; there is no systemd or Windows service equivalent yet. On
@@ -41,9 +44,12 @@ Linux and Windows, configure an MCP client against the running server by hand, u
 credentials procedure below.
 
 Owner-only file permissions are enforced on macOS and Linux. Windows does not implement the
-POSIX permission bits, so the checks that depend on them, and the tests covering them, are
-skipped there; confidentiality on Windows rests on the account's own profile ACLs instead.
-`context_server.platform_support` holds every platform branch behind this.
+POSIX permission bits, so the checks that depend on them do not run there; confidentiality
+on Windows rests on the account's own profile ACLs instead. Some tests skip on Windows for
+this reason, and some POSIX-only assertions sit inside tests that still run, conditioned at
+the assertion itself -- so a passing Windows run is not a claim that those modes were
+checked. `context_server.platform_support` keeps those branches in one place, so the rest of
+the package never reaches for a POSIX-only attribute of `os` directly.
 
 ### The interpreter must be able to load SQLite extensions
 
@@ -334,12 +340,13 @@ mapping. Revoking the GitHub OAuth app grant itself remains a separate action in
 
 ## Gate 0 status
 
-The suite has 97 automated tests, covering the memory service, configuration, and MCP
-cross-provider workflows. All 97 were recorded passing on macOS before the cross-platform
-changes; they have not been re-run on macOS since, and the CI matrix described under
-[Supported platforms](#supported-platforms) is what establishes the three-platform result.
-On Windows, 92 pass and 5 are skipped — the POSIX file-permission and symbolic-link checks,
-which that platform cannot express — on both Python 3.12 and 3.13.
+The suite covers the memory service, configuration, and MCP cross-provider workflows. The
+CI matrix described under [Supported platforms](#supported-platforms) is what establishes
+the three-platform result: every push and pull request runs the full suite, `ruff check` and
+`mypy src` on Linux, macOS and Windows, and the `ci-complete` check passes only when every
+job in the matrix did. A few tests skip on Windows, where the POSIX permission bits they
+assert do not exist. Test counts are not quoted here because they go stale on the next
+commit that adds one; `ci-complete` on the pull request is the live answer.
 
 A local server process has completed synthetic
 authenticated MCP round trips with Codex, Claude, and Copilot provider credentials.

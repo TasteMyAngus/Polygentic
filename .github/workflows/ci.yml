@@ -1,0 +1,118 @@
+name: CI
+
+# The project is developed on macOS and deployed there as a LaunchAgent, but it
+# is meant to run on macOS, Linux and Windows. Only a matrix proves that: the
+# POSIX-only parts of the file handling in context_server.platform_support are
+# invisible to a single-platform run, and mypy checks a different branch of
+# every `sys.platform` test on each OS, so three runs are three distinct type
+# checks rather than the same one repeated.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Always use uv's own managed interpreters, never one preinstalled on the
+  # runner. The macOS images ship a Python at /usr/local/bin/python3.12 built
+  # without loadable SQLite extension support, which sqlite-vec needs, so
+  # letting uv pick it fails 28 tests with an AttributeError on
+  # enable_load_extension. The Linux and Windows jobs passed only because uv
+  # downloaded a managed build there. Pinning this also keeps the three
+  # platforms on the same interpreter family rather than whatever each image
+  # happens to carry.
+  UV_PYTHON_PREFERENCE: only-managed
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    # Tests take about a minute. This only has to be larger than a healthy run,
+    # so a genuine hang fails in bounded time instead of occupying a runner.
+    # It does not cover time spent queuing for a runner, which is not execution
+    # time -- see the macOS exclusion below.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is arm64, matching the Apple silicon deployment target.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Tracks requires-python = ">=3.12,<3.14" in pyproject.toml.
+        python-version: ["3.12", "3.13"]
+        exclude:
+          # Only one macOS runner is available to this repository at a time. In
+          # two separate runs, one macOS job was assigned a runner within
+          # seconds while the other recorded zero steps and was cancelled after
+          # waiting 15 minutes, never having started; both Linux jobs and both
+          # Windows jobs started immediately in the same runs. Asking for two
+          # macOS runners therefore guarantees one is cancelled, which would
+          # hold ci-complete red permanently and block every pull request once
+          # it is a required check.
+          #
+          # 3.12 is the version kept, because that is what the deployment host
+          # runs. 3.13 stays covered on Linux and Windows.
+          - os: macos-latest
+            python-version: "3.13"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        # Pinned to an exact release: astral-sh/setup-uv publishes no floating
+        # major tag past v7, so there is no `v10` to track.
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the project
+        # --locked fails rather than silently relocking, so a pyproject change
+        # committed without a matching uv.lock is caught here.
+        run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
+
+      - name: Lint
+        # `ruff check` only. The tree is not `ruff format` clean (14 of 29 files
+        # would be reformatted), so adopting the formatter needs a deliberate
+        # one-time commit of its own before a check like that can be enforced.
+        run: uv run ruff check .
+
+      - name: Type-check
+        # Run on every OS deliberately: mypy resolves `sys.platform` for the
+        # host it runs on, so the POSIX-only and Windows-only branches are each
+        # only checked on their own platform.
+        run: uv run mypy src
+
+      - name: Test
+        # Every test uses a fake embedder, so nothing here downloads a model or
+        # reaches the network.
+        run: uv run pytest
+
+  ci-complete:
+    # One stable check for branch protection to require. Protection matches
+    # required checks by name, so naming the matrix jobs directly would
+    # break the rule every time the matrix changes -- adding a Python version
+    # would silently leave the new job unrequired, and removing one would block
+    # every pull request on a check that never reports again. This name holds
+    # still while the matrix underneath it changes.
+    name: ci-complete
+    runs-on: ubuntu-latest
+    needs: test
+    # Run even when the matrix fails, so this reports a definite failure
+    # instead of being skipped. A skipped required check never resolves.
+    if: always()
+    steps:
+      - name: Require every matrix job to have succeeded
+        # needs.test.result is 'success' only if all matrix jobs succeeded; it
+        # is 'failure', 'cancelled' or 'skipped' otherwise. Asserting it
+        # explicitly is what makes this job fail -- without the assertion it
+        # would pass regardless, because `if: always()` means it still runs.
+        run: |
+          echo "test matrix result: ${{ needs.test.result }}"
+          test "${{ needs.test.result }}" = "success"

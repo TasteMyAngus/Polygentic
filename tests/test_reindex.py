@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -73,7 +75,8 @@ async def test_reindex_builds_a_validated_copy_and_preserves_original(
         await reindex_database(data_dir, reindexed_path, "new-model", AxisEmbedder(alpha_axis=1))
         == reindexed_path
     )
-    assert reindexed_path.stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(reindexed_path.stat().st_mode) == 0o600
 
     original = MemoryDatabase(data_dir)
     try:

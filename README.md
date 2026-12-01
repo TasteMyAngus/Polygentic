@@ -26,9 +26,62 @@ other public endpoint until production deployment and exposure checks are comple
 bearer token is a secret; configure clients to supply it as an authorization header and
 never put it in a repository or agent-visible instructions.
 
+## Supported platforms
+
+The server and every command that works with the local database run on macOS, Linux and
+Windows: `context-server`, `context-session-state`, `context-backup`, `context-restore`,
+`context-reindex` and `context-evaluate-retrieval`. GitHub Actions runs the test suite,
+`ruff check` and `mypy src` on all three operating systems: Python 3.12 and 3.13 on Linux
+and Windows, and Python 3.12 on macOS, which is the version the deployment host runs. Only
+one macOS runner is available to this repository at a time, so asking for two gets one of
+them cancelled. The type check runs on every job because `mypy` resolves `sys.platform` for
+the host it runs on, so a single-platform run leaves the other platforms' branches
+unchecked.
+
+Automated client setup is macOS-only. `context-setup` installs a launchd LaunchAgent and
+refuses to run anywhere else; there is no systemd or Windows service equivalent yet. On
+Linux and Windows, configure an MCP client against the running server by hand, using the
+credentials procedure below.
+
+Owner-only file permissions are enforced on macOS and Linux. Windows does not implement the
+POSIX permission bits, so the checks that depend on them do not run there; confidentiality
+on Windows rests on the account's own profile ACLs instead. Most of the tests that skip on
+Windows skip for this reason, and some POSIX-only assertions sit inside tests that still
+run, conditioned at the assertion itself -- so a passing Windows run is not a claim that
+those modes were checked. `context_server.platform_support` keeps those branches in one place, so the rest of
+the package never reaches for a POSIX-only attribute of `os` directly.
+
+### The interpreter must be able to load SQLite extensions
+
+Vector search is `sqlite-vec`, a loadable SQLite extension, so the Python running this
+project must have been built with `--enable-loadable-sqlite-extensions`. Not every build
+is: the Python preinstalled on GitHub's macOS runner images is not, and neither are some
+other macOS builds. On such an interpreter the server refuses to start with a message
+naming this cause. Check a candidate interpreter before installing against it:
+
+```sh
+python -c "import sqlite3; print(hasattr(sqlite3.connect(':memory:'), 'enable_load_extension'))"
+```
+
+`True` means it will work. `uv`'s managed interpreters have the support, which is why CI
+pins `UV_PYTHON_PREFERENCE=only-managed` rather than using whatever Python a runner image
+carries. This is worth checking on a deployment host before installing the LaunchAgent,
+because `python3` on a Mac may resolve to a build without it.
+
 ## Local development
 
-Requirements: Python 3.12 or 3.13. On macOS, create a development environment with:
+Requirements: Python 3.12 or 3.13, on macOS, Linux or Windows.
+
+With `uv`, on any of the three:
+
+```sh
+uv sync --locked --extra dev
+uv run pytest
+uv run ruff check .
+uv run mypy src
+```
+
+Without `uv`, on macOS or Linux:
 
 ```sh
 python3.12 -m venv .venv
@@ -38,6 +91,12 @@ python3.12 -m venv .venv
 .venv/bin/ruff check .
 .venv/bin/mypy src
 ```
+
+The equivalent on Windows PowerShell uses `.venv\Scripts\` in place of `.venv/bin/`.
+
+The rest of this document spells paths as `.venv/bin/<command>`, which is the macOS and
+Linux layout; read them as `.venv\Scripts\<command>` on Windows, or run the same command
+through `uv run`.
 
 If Python was installed by `uv`, add `~/.local/bin` to your `PATH` when needed.
 `pyproject.toml` and `uv.lock` are the dependency sources of truth.
@@ -281,8 +340,16 @@ mapping. Revoking the GitHub OAuth app grant itself remains a separate action in
 
 ## Gate 0 status
 
-On macOS, all 97 automated tests pass, including the initial memory service, configuration,
-and MCP cross-provider workflow tests. A local server process has completed synthetic
+The suite covers the memory service, configuration, and MCP cross-provider workflows. The
+CI matrix described under [Supported platforms](#supported-platforms) is what establishes
+the three-platform result: every pull request, and every push to `main`, runs the full
+suite, `ruff check` and `mypy src` on Linux, macOS and Windows, and the `ci-complete` check
+passes only when every job in the matrix did. Some tests skip on Windows: most assert POSIX
+permission bits, one asserts quoting for a POSIX shell, and the symbolic-link ones run only
+where the account is allowed to create a symlink. Test counts are not quoted here because they go stale on the next
+commit that adds one; `ci-complete` on the pull request is the live answer.
+
+A local server process has completed synthetic
 authenticated MCP round trips with Codex, Claude, and Copilot provider credentials.
 Missing/invalid credentials and unexpected Host/Origin headers were rejected. The real
 FastEmbed model loaded locally and returned 384-dimensional embeddings; a real-model hybrid

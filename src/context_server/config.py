@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from platformdirs import user_cache_path, user_data_path
 
+from context_server import platform_support
+
 _PROVIDER_ID = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 _SHA256 = re.compile(r"^[a-fA-F0-9]{64}$")
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -149,17 +151,17 @@ def _load_local_github_oauth() -> LocalGitHubOAuth | None:
         ):
             raise ConfigurationError("OAuth base URL must be an HTTPS origin")
         external_base_url = f"https://{parsed.netloc.lower()}"
-    if os.name != "posix":
+    if not platform_support.IS_POSIX:
         raise ConfigurationError("Local GitHub OAuth requires a POSIX secret file")
 
     path = Path(secret_file)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | platform_support.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as secret:
             file_stat = os.fstat(secret.fileno())
             if not stat.S_ISREG(file_stat.st_mode):
                 raise ConfigurationError("GitHub OAuth secret must be a regular file")
-            if os.name == "posix" and stat.S_IMODE(file_stat.st_mode) & 0o077:
+            if platform_support.is_group_or_world_accessible(file_stat):
                 raise ConfigurationError("GitHub OAuth secret permissions must be owner-only")
             value = secret.read(4097)
     except OSError as exc:
@@ -186,7 +188,7 @@ def load_credentials(path: Path) -> tuple[ProviderCredential, ...]:
         raise ConfigurationError("Credential path must be a regular file")
     if file_stat.st_size > _MAX_CREDENTIAL_FILE_BYTES:
         raise ConfigurationError("Credential file exceeds the 64 KiB limit")
-    if os.name == "posix" and stat.S_IMODE(file_stat.st_mode) & 0o077:
+    if platform_support.is_group_or_world_accessible(file_stat):
         raise ConfigurationError("Credential file permissions must be restricted to its owner")
 
     try:

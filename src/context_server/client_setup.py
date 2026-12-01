@@ -22,6 +22,7 @@ from fastmcp import Client
 from fastmcp.server import create_proxy
 from mcp.shared.exceptions import McpError
 
+from context_server import platform_support
 from context_server.config import (
     EMBEDDING_MODEL,
     ConfigurationError,
@@ -47,9 +48,9 @@ def _ensure_private_directory(path: Path) -> None:
     directory_stat = path.stat()
     if not stat.S_ISDIR(directory_stat.st_mode):
         raise ClientSetupError(f"Path must be a directory: {path}")
-    if os.name == "posix" and directory_stat.st_uid != os.getuid():
+    if not platform_support.owned_by_current_user(directory_stat):
         raise ClientSetupError(f"Directory must be owned by the current user: {path}")
-    if os.name == "posix":
+    if platform_support.IS_POSIX:
         os.chmod(path, 0o700)
 
 
@@ -67,11 +68,10 @@ def _check_private_file(
         raise ClientSetupError(f"Unable to inspect file: {path}") from exc
     if not stat.S_ISREG(file_stat.st_mode):
         raise ClientSetupError(f"Path must be a regular file: {path}")
-    if os.name == "posix":
-        if file_stat.st_uid != os.getuid():
-            raise ClientSetupError(f"File must be owned by the current user: {path}")
-        if owner_only and stat.S_IMODE(file_stat.st_mode) & 0o077:
-            raise ClientSetupError(f"File permissions must be owner-only: {path}")
+    if not platform_support.owned_by_current_user(file_stat):
+        raise ClientSetupError(f"File must be owned by the current user: {path}")
+    if owner_only and platform_support.is_group_or_world_accessible(file_stat):
+        raise ClientSetupError(f"File permissions must be owner-only: {path}")
     if file_stat.st_size > max_bytes:
         raise ClientSetupError(f"File is too large: {path}")
     return file_stat
@@ -84,24 +84,19 @@ def _atomic_write(path: Path, contents: bytes, *, mode: int = 0o600) -> None:
         existing = path.stat()
         if not stat.S_ISREG(existing.st_mode):
             raise ClientSetupError(f"Refusing to replace a non-file path: {path}")
-        if os.name == "posix" and existing.st_uid != os.getuid():
+        if not platform_support.owned_by_current_user(existing):
             raise ClientSetupError(f"File must be owned by the current user: {path}")
 
     fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary_name)
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as temporary_file:
+            platform_support.restrict_to_owner(temporary_file.fileno(), mode)
             temporary_file.write(contents)
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
         os.replace(temporary_path, path)
-        if os.name == "posix":
-            directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+        platform_support.fsync_directory(path.parent)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -109,7 +104,7 @@ def _atomic_write(path: Path, contents: bytes, *, mode: int = 0o600) -> None:
 def _read_client_token(path: Path) -> str:
     _check_private_file(path)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | platform_support.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as token_file:
             raw_token = token_file.read(_MAX_TOKEN_BYTES + 1)
     except OSError as exc:
@@ -439,7 +434,8 @@ def _validate_launch_agent(path: Path, document: dict[str, object]) -> None:
 
 
 def _start_launch_agent(launchctl: str, plist_path: Path) -> None:
-    target = f"gui/{os.getuid()}/{_SERVER_LABEL}"
+    uid = platform_support.require_posix_uid()
+    target = f"gui/{uid}/{_SERVER_LABEL}"
     status = subprocess.run(
         [launchctl, "print", target],
         capture_output=True,
@@ -455,7 +451,7 @@ def _start_launch_agent(launchctl: str, plist_path: Path) -> None:
         )
     else:
         action = subprocess.run(
-            [launchctl, "bootstrap", f"gui/{os.getuid()}", str(plist_path)],
+            [launchctl, "bootstrap", f"gui/{uid}", str(plist_path)],
             capture_output=True,
             text=True,
             check=False,

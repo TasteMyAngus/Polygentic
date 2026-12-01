@@ -10,6 +10,7 @@ from typing import Protocol
 
 from fastembed import TextEmbedding
 
+from context_server import platform_support
 from context_server.config import EMBEDDING_MODEL
 
 EMBEDDING_DIMENSIONS = 384
@@ -62,7 +63,7 @@ class FastEmbedder:
             if self._cache_dir.is_symlink():
                 raise EmbeddingError("Embedding cache directory must not be a symbolic link")
             self._cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.name == "posix":
+            if platform_support.IS_POSIX:
                 os.chmod(self._cache_dir, 0o700)
         self._model = TextEmbedding(
             model_name=self._model_name,

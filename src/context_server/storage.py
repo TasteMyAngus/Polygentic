@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import sqlite_vec  # type: ignore[import-untyped]
 
+from context_server import platform_support
 from context_server.embeddings import EMBEDDING_DIMENSIONS
 
 _SCHEMA_VERSION = 3
@@ -180,6 +181,20 @@ class MemoryDatabase:
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute("PRAGMA busy_timeout = 10000")
+            if not hasattr(self._connection, "enable_load_extension"):
+                # sqlite3.Connection only grows this method when CPython is
+                # built with --enable-loadable-sqlite-extensions. Without it
+                # sqlite-vec cannot load and there is no vector search, so
+                # say which interpreter is at fault rather than letting an
+                # AttributeError surface from the next line. Some macOS
+                # Python builds ship with the support disabled, including the
+                # one preinstalled on GitHub's macOS runner images.
+                raise MemoryStorageError(
+                    "This Python cannot load SQLite extensions, which sqlite-vec needs "
+                    "for vector search. Use an interpreter built with loadable SQLite "
+                    "extension support; check one with: python -c \"import sqlite3; "
+                    "print(hasattr(sqlite3.connect(':memory:'), 'enable_load_extension'))\""
+                )
             self._connection.enable_load_extension(True)
             sqlite_vec.load(self._connection)
             self._connection.enable_load_extension(False)
@@ -189,7 +204,7 @@ class MemoryDatabase:
                     raise MemoryStorageError("SQLite could not enable WAL journaling")
                 self._connection.execute("PRAGMA synchronous = FULL")
             self._initialize_schema()
-            if self._database_path is not None and os.name == "posix":
+            if self._database_path is not None and platform_support.IS_POSIX:
                 os.chmod(self._database_path, 0o600)
         except Exception:
             if hasattr(self, "_connection"):
@@ -203,12 +218,11 @@ class MemoryDatabase:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not data_dir.is_dir():
             raise MemoryStorageError("Memory data path must be a directory")
-        if os.name == "posix":
-            directory_stat = data_dir.stat()
-            if directory_stat.st_uid != os.getuid():
-                raise MemoryStorageError("Memory data directory must be owned by the service user")
-            if stat.S_IMODE(directory_stat.st_mode) & 0o077:
-                raise MemoryStorageError("Memory data directory permissions must be owner-only")
+        directory_stat = data_dir.stat()
+        if not platform_support.owned_by_current_user(directory_stat):
+            raise MemoryStorageError("Memory data directory must be owned by the service user")
+        if platform_support.is_group_or_world_accessible(directory_stat):
+            raise MemoryStorageError("Memory data directory permissions must be owner-only")
 
     def close(self) -> None:
         with self._lock:
@@ -320,7 +334,7 @@ class MemoryDatabase:
             backup_stat = backup_path.stat()
             if not stat.S_ISREG(backup_stat.st_mode):
                 raise MemoryStorageError("Backup destination must be a regular file")
-            if os.name == "posix" and backup_stat.st_uid != os.getuid():
+            if not platform_support.owned_by_current_user(backup_stat):
                 raise MemoryStorageError("Backup destination must be owned by the service user")
             if not overwrite:
                 raise MemoryConflictError(
@@ -331,7 +345,7 @@ class MemoryDatabase:
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent.is_symlink() or not parent.is_dir():
             raise MemoryStorageError("Backup destination parent must be a directory")
-        if os.name == "posix" and parent.stat().st_uid != os.getuid():
+        if not platform_support.owned_by_current_user(parent.stat()):
             raise MemoryStorageError("Backup destination parent must be owned by the service user")
 
         temporary_path: Path | None = None
@@ -359,17 +373,11 @@ class MemoryDatabase:
                         raise MemoryStorageError("Database backup contains foreign-key violations")
                 finally:
                     target.close()
-            with temporary_path.open("rb") as backup_file:
-                os.fsync(backup_file.fileno())
+            platform_support.fsync_file(temporary_path)
             os.replace(temporary_path, backup_path)
             temporary_path = None
             os.chmod(backup_path, 0o600)
-            if os.name == "posix":
-                parent_fd = os.open(parent, os.O_RDONLY)
-                try:
-                    os.fsync(parent_fd)
-                finally:
-                    os.close(parent_fd)
+            platform_support.fsync_directory(parent)
             return backup_path
         except sqlite3.Error as exc:
             raise MemoryStorageError("Unable to create a consistent SQLite backup") from exc
@@ -394,11 +402,10 @@ class MemoryDatabase:
             raise MemoryStorageError("Unable to read database backup") from exc
         if not stat.S_ISREG(source_stat.st_mode):
             raise MemoryStorageError("Backup source must be a regular file")
-        if os.name == "posix":
-            if source_stat.st_uid != os.getuid():
-                raise MemoryStorageError("Backup source must be owned by the service user")
-            if stat.S_IMODE(source_stat.st_mode) & 0o077:
-                raise MemoryStorageError("Backup source permissions must be owner-only")
+        if not platform_support.owned_by_current_user(source_stat):
+            raise MemoryStorageError("Backup source must be owned by the service user")
+        if platform_support.is_group_or_world_accessible(source_stat):
+            raise MemoryStorageError("Backup source permissions must be owner-only")
 
         resolved_source = backup_path.resolve()
         cls._prepare_data_dir(data_dir)
@@ -411,7 +418,7 @@ class MemoryDatabase:
             database_stat = database_path.stat()
             if not stat.S_ISREG(database_stat.st_mode):
                 raise MemoryStorageError("Destination database must be a regular file")
-            if os.name == "posix" and database_stat.st_uid != os.getuid():
+            if not platform_support.owned_by_current_user(database_stat):
                 raise MemoryStorageError("Destination database must be owned by the service user")
             if not overwrite:
                 raise MemoryConflictError(
@@ -483,12 +490,7 @@ class MemoryDatabase:
                 cls.require_stopped(data_dir)
                 os.replace(ready_path, database_path)
                 os.chmod(database_path, 0o600)
-                if os.name == "posix":
-                    directory_fd = os.open(data_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                platform_support.fsync_directory(data_dir)
         except sqlite3.DatabaseError as exc:
             raise MemoryStorageError("Backup is not a valid SQLite database") from exc
         except sqlite3.Error as exc:

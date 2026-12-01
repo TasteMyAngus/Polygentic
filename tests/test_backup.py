@@ -18,6 +18,29 @@ from context_server.storage import (
 )
 
 
+def _require_symlinks(link: Path, target: Path) -> None:
+    """Point ``link`` at ``target``, or skip the calling test.
+
+    Windows permits symlink creation only for an account holding
+    SeCreateSymbolicLinkPrivilege, which Developer Mode or elevation grants.
+    ``Path.is_symlink()`` detects symlinks wherever they exist, so the two
+    symlink guards in ``storage`` are live code on Windows; guarding their
+    tests on the platform discarded that coverage for every Windows machine,
+    including one that can create them.
+
+    The attempt is made on the path the test will really use. A probe in the
+    system temp directory can land on a different filesystem from pytest's base
+    temp directory -- with ``--basetemp`` or a ``TMPDIR`` set for one and not
+    the other -- and then reports "available" for a path that cannot take a
+    symlink. Skipping from inside the test also keeps such a failure a skip
+    rather than a collection error for every test in this file.
+    """
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symbolic link at {link}: {exc}")
+
+
 class BackupEmbedder:
     async def embed(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
         return [tuple([1.0] + [0.0] * 383) for _ in texts]
@@ -55,12 +78,14 @@ async def test_consistent_backup_restores_records_and_search_indexes(tmp_path: P
     finally:
         database.close()
 
-    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
     restored_dir = tmp_path / "restored"
     assert MemoryDatabase.restore_from_backup(backup_path, restored_dir) == (
         restored_dir / "context.sqlite3"
     )
-    assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
 
     restored = MemoryDatabase(restored_dir)
     memory = MemoryService(restored, BackupEmbedder())
@@ -150,14 +175,6 @@ def test_backup_and_restore_reject_unsafe_paths_and_invalid_files(tmp_path: Path
         assert existing_backup.read_bytes() == b"keep this backup"
         persistent.backup_to(existing_backup, overwrite=True)
         assert existing_backup.read_bytes().startswith(b"SQLite format 3")
-
-        symlink_target = tmp_path / "symlink-target"
-        symlink_target.write_bytes(b"target")
-        symlink_target.chmod(0o600)
-        symlink = tmp_path / "backup-symlink.sqlite3"
-        symlink.symlink_to(symlink_target)
-        with pytest.raises(MemoryStorageError, match="symbolic link"):
-            persistent.backup_to(symlink)
     finally:
         persistent.close()
     existing_database_bytes = live_path.read_bytes()
@@ -165,10 +182,6 @@ def test_backup_and_restore_reject_unsafe_paths_and_invalid_files(tmp_path: Path
     invalid_backup = tmp_path / "invalid.sqlite3"
     invalid_backup.write_bytes(b"not a SQLite database")
     os.chmod(invalid_backup, 0o600)
-    invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
-    invalid_symlink.symlink_to(invalid_backup)
-    with pytest.raises(MemoryStorageError, match="symbolic link"):
-        MemoryDatabase.restore_from_backup(invalid_symlink, data_dir, overwrite=True)
     with pytest.raises(MemoryStorageError, match="valid SQLite database"):
         MemoryDatabase.restore_from_backup(
             invalid_backup, data_dir, overwrite=True
@@ -214,3 +227,44 @@ async def test_backup_and_restore_cli_use_explicit_data_directories(
         assert record.content == "The command line backup must preserve searchable context."
     finally:
         restored.close()
+
+
+def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
+    """``backup_to``'s symlink guard, visibly covered or visibly skipped.
+
+    This assertion used to sit inside a larger test behind an
+    ``os.name == "posix"`` check, so a passing Windows run said nothing about
+    it either way. ``Path.is_symlink()`` works on Windows, so the guard is live
+    code there.
+    """
+    database = MemoryDatabase(tmp_path / "source")
+    try:
+        symlink_target = tmp_path / "symlink-target"
+        symlink_target.write_bytes(b"target")
+        if os.name == "posix":
+            symlink_target.chmod(0o600)
+        symlink = tmp_path / "backup-symlink.sqlite3"
+        _require_symlinks(symlink, symlink_target)
+
+        with pytest.raises(MemoryStorageError, match="symbolic link"):
+            database.backup_to(symlink)
+    finally:
+        database.close()
+
+
+def test_restore_from_backup_rejects_a_symlinked_source(tmp_path: Path) -> None:
+    """The matching guard in ``restore_from_backup``.
+
+    It runs before anything touches the destination directory, so the
+    destination here need not exist.
+    """
+    invalid_backup = tmp_path / "invalid.sqlite3"
+    invalid_backup.write_bytes(b"not a SQLite database")
+    os.chmod(invalid_backup, 0o600)
+    invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
+    _require_symlinks(invalid_symlink, invalid_backup)
+
+    with pytest.raises(MemoryStorageError, match="symbolic link"):
+        MemoryDatabase.restore_from_backup(
+            invalid_symlink, tmp_path / "destination", overwrite=True
+        )

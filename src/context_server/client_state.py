@@ -13,6 +13,8 @@ from urllib.parse import urlsplit, urlunsplit
 from platformdirs import user_state_path
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from context_server import platform_support
+
 _PROVIDER_ID = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MAX_STATE_BYTES = 16 * 1024
@@ -120,10 +122,10 @@ class SessionStateStore:
             return
         if self._directory.is_symlink() or not self._directory.is_dir():
             raise ClientStateError("Client state path must be a directory")
-        if os.name == "posix":
-            directory_stat = self._directory.stat()
-            if directory_stat.st_uid != os.getuid():
-                raise ClientStateError("Client state directory must be owned by the current user")
+        directory_stat = self._directory.stat()
+        if not platform_support.owned_by_current_user(directory_stat):
+            raise ClientStateError("Client state directory must be owned by the current user")
+        if platform_support.IS_POSIX:
             os.chmod(self._directory, 0o700)
 
     def _read_if_exists(self, path: Path) -> ClientSessionState | None:
@@ -139,9 +141,7 @@ class SessionStateStore:
         try:
             fd = os.open(
                 path,
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0),
+                os.O_RDONLY | platform_support.O_NOFOLLOW | platform_support.O_NONBLOCK,
             )
         except OSError as exc:
             raise ClientStateError("Unable to open local session state") from exc
@@ -149,11 +149,10 @@ class SessionStateStore:
             file_stat = os.fstat(state_file.fileno())
             if not stat.S_ISREG(file_stat.st_mode):
                 raise ClientStateError("Local session state must be a regular file")
-            if os.name == "posix":
-                if file_stat.st_uid != os.getuid():
-                    raise ClientStateError("Local session state must be owned by the current user")
-                if stat.S_IMODE(file_stat.st_mode) & 0o077:
-                    raise ClientStateError("Local session state permissions must be owner-only")
+            if not platform_support.owned_by_current_user(file_stat):
+                raise ClientStateError("Local session state must be owned by the current user")
+            if platform_support.is_group_or_world_accessible(file_stat):
+                raise ClientStateError("Local session state permissions must be owner-only")
             raw_state = state_file.read(_MAX_STATE_BYTES + 1)
         if len(raw_state) > _MAX_STATE_BYTES:
             raise ClientStateError("Local session state exceeds the size limit")
@@ -179,15 +178,7 @@ class SessionStateStore:
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
             os.replace(temporary_path, path)
-            if os.name == "posix":
-                directory_fd = os.open(
-                    self._directory,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                )
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+            platform_support.fsync_directory(self._directory)
         finally:
             temporary_path.unlink(missing_ok=True)
 

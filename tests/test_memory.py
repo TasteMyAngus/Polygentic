@@ -14,6 +14,7 @@ from context_server.storage import (
     MemoryConflictError,
     MemoryDatabase,
     MemoryNotFoundError,
+    MemoryStorageError,
 )
 
 
@@ -786,3 +787,32 @@ def test_schema_v1_migrates_to_shared_space_schema_v3(tmp_path: Path) -> None:
         assert space_types == {"provider", "session"}
     finally:
         migrated.close()
+
+
+def test_database_rejects_a_python_without_sqlite_extension_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Python built without loadable SQLite extensions must say so clearly.
+
+    sqlite3.Connection only has enable_load_extension when CPython was built
+    with --enable-loadable-sqlite-extensions. Some macOS builds ship without
+    it, including the Python preinstalled on GitHub's macOS runner images,
+    where this surfaced as 28 tests failing on a bare AttributeError.
+    """
+    real_connect = sqlite3.connect
+
+    class ConnectionWithoutExtensions(sqlite3.Connection):
+        """A connection missing the attribute, as such a build produces."""
+
+        @property
+        def enable_load_extension(self) -> object:  # pragma: no cover - raises
+            raise AttributeError("enable_load_extension")
+
+    def connect_without_extensions(*args: object, **kwargs: object) -> sqlite3.Connection:
+        kwargs["factory"] = ConnectionWithoutExtensions
+        return real_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", connect_without_extensions)
+
+    with pytest.raises(MemoryStorageError, match="cannot load SQLite extensions"):
+        MemoryDatabase()

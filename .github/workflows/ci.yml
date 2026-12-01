@@ -34,6 +34,11 @@ jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    # Tests take about a minute. This only has to be larger than a healthy run,
+    # so a genuine hang fails in bounded time instead of occupying a runner.
+    # It does not cover time spent queuing for a runner, which is not execution
+    # time -- see the macOS exclusion below.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +46,20 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # Tracks requires-python = ">=3.12,<3.14" in pyproject.toml.
         python-version: ["3.12", "3.13"]
+        exclude:
+          # Only one macOS runner is available to this repository at a time. In
+          # two separate runs, one macOS job was assigned a runner within
+          # seconds while the other recorded zero steps and was cancelled after
+          # waiting 15 minutes, never having started; both Linux jobs and both
+          # Windows jobs started immediately in the same runs. Asking for two
+          # macOS runners therefore guarantees one is cancelled, which would
+          # hold ci-complete red permanently and block every pull request once
+          # it is a required check.
+          #
+          # 3.12 is the version kept, because that is what the deployment host
+          # runs. 3.13 stays covered on Linux and Windows.
+          - os: macos-latest
+            python-version: "3.13"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7

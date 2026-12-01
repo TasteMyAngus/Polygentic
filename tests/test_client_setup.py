@@ -64,8 +64,9 @@ def test_setup_codex_creates_private_auth_files_config_and_loopback_agent(
             "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
         }
     ]
-    assert stat.S_IMODE((config_dir / "credentials.json").stat().st_mode) == 0o600
-    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE((config_dir / "credentials.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
     codex_config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     assert codex_config["model"]["model"] == "test-model"
@@ -73,7 +74,8 @@ def test_setup_codex_creates_private_auth_files_config_and_loopback_agent(
         "url": "http://127.0.0.1:8000/mcp",
         "http_headers_helper": str(helper),
     }
-    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
     assert token not in config_path.read_text(encoding="utf-8")
 
     agent_path = home / "Library/LaunchAgents/com.polygentic.context-server.plist"
@@ -84,7 +86,8 @@ def test_setup_codex_creates_private_auth_files_config_and_loopback_agent(
         config_dir / "credentials.json"
     )
     assert token not in agent_path.read_text(encoding="utf-8")
-    assert stat.S_IMODE(agent_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(agent_path.stat().st_mode) == 0o600
 
 
 def test_setup_codex_is_idempotent_and_requires_explicit_rotation(
@@ -180,13 +183,21 @@ def test_setup_claude_uses_private_dynamic_header_helper(
     token_path = home / ".config/polygentic/client-token-claude"
     token = _read_client_token(token_path)
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    assert config["mcpServers"]["polygentic"] == {
-        "type": "http",
-        "url": "http://127.0.0.1:8000/mcp",
-        "headersHelper": f"{helper} --provider claude",
-    }
+    server_entry = config["mcpServers"]["polygentic"]
+    assert server_entry["type"] == "http"
+    assert server_entry["url"] == "http://127.0.0.1:8000/mcp"
+    assert set(server_entry) == {"type", "url", "headersHelper"}
+    if os.name == "posix":
+        # setup_claude quotes the helper path for a POSIX shell. A Windows path
+        # would come back single-quoted, which that shell syntax does not apply
+        # to -- and context-setup refuses to run off macOS anyway (setup_main).
+        assert server_entry["headersHelper"] == f"{helper} --provider claude"
+    else:
+        assert server_entry["headersHelper"].endswith(" --provider claude")
+        assert str(helper) in server_entry["headersHelper"]
     assert token not in config_path.read_text(encoding="utf-8")
-    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
     setup_claude(**kwargs)
     assert len(commands) == 1
@@ -280,7 +291,8 @@ def test_setup_copilot_preserves_config_and_keeps_token_out_of_config(tmp_path: 
         {"provider": "copilot", "token_sha256": hashlib.sha256(token.encode()).hexdigest()}
     ]
     assert token not in first_contents
-    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
     setup_copilot(**kwargs)
     assert _read_client_token(token_path) == token

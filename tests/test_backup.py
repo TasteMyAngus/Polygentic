@@ -55,12 +55,14 @@ async def test_consistent_backup_restores_records_and_search_indexes(tmp_path: P
     finally:
         database.close()
 
-    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
     restored_dir = tmp_path / "restored"
     assert MemoryDatabase.restore_from_backup(backup_path, restored_dir) == (
         restored_dir / "context.sqlite3"
     )
-    assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
 
     restored = MemoryDatabase(restored_dir)
     memory = MemoryService(restored, BackupEmbedder())
@@ -151,13 +153,14 @@ def test_backup_and_restore_reject_unsafe_paths_and_invalid_files(tmp_path: Path
         persistent.backup_to(existing_backup, overwrite=True)
         assert existing_backup.read_bytes().startswith(b"SQLite format 3")
 
-        symlink_target = tmp_path / "symlink-target"
-        symlink_target.write_bytes(b"target")
-        symlink_target.chmod(0o600)
-        symlink = tmp_path / "backup-symlink.sqlite3"
-        symlink.symlink_to(symlink_target)
-        with pytest.raises(MemoryStorageError, match="symbolic link"):
-            persistent.backup_to(symlink)
+        if os.name == "posix":
+            symlink_target = tmp_path / "symlink-target"
+            symlink_target.write_bytes(b"target")
+            symlink_target.chmod(0o600)
+            symlink = tmp_path / "backup-symlink.sqlite3"
+            symlink.symlink_to(symlink_target)
+            with pytest.raises(MemoryStorageError, match="symbolic link"):
+                persistent.backup_to(symlink)
     finally:
         persistent.close()
     existing_database_bytes = live_path.read_bytes()
@@ -165,10 +168,11 @@ def test_backup_and_restore_reject_unsafe_paths_and_invalid_files(tmp_path: Path
     invalid_backup = tmp_path / "invalid.sqlite3"
     invalid_backup.write_bytes(b"not a SQLite database")
     os.chmod(invalid_backup, 0o600)
-    invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
-    invalid_symlink.symlink_to(invalid_backup)
-    with pytest.raises(MemoryStorageError, match="symbolic link"):
-        MemoryDatabase.restore_from_backup(invalid_symlink, data_dir, overwrite=True)
+    if os.name == "posix":
+        invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
+        invalid_symlink.symlink_to(invalid_backup)
+        with pytest.raises(MemoryStorageError, match="symbolic link"):
+            MemoryDatabase.restore_from_backup(invalid_symlink, data_dir, overwrite=True)
     with pytest.raises(MemoryStorageError, match="valid SQLite database"):
         MemoryDatabase.restore_from_backup(
             invalid_backup, data_dir, overwrite=True

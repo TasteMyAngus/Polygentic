@@ -26,9 +26,39 @@ other public endpoint until production deployment and exposure checks are comple
 bearer token is a secret; configure clients to supply it as an authorization header and
 never put it in a repository or agent-visible instructions.
 
+## Supported platforms
+
+The server and every command that works with the local database run on macOS, Linux and
+Windows: `context-server`, `context-session-state`, `context-backup`, `context-restore`,
+`context-reindex` and `context-evaluate-retrieval`. GitHub Actions runs the test suite,
+`ruff check` and `mypy src` on all three operating systems for Python 3.12 and 3.13. The
+type check runs on each one because `mypy` resolves `sys.platform` for the host it runs on,
+so a single-platform run leaves the other platforms' branches unchecked.
+
+Automated client setup is macOS-only. `context-setup` installs a launchd LaunchAgent and
+refuses to run anywhere else; there is no systemd or Windows service equivalent yet. On
+Linux and Windows, configure an MCP client against the running server by hand, using the
+credentials procedure below.
+
+Owner-only file permissions are enforced on macOS and Linux. Windows does not implement the
+POSIX permission bits, so the checks that depend on them, and the tests covering them, are
+skipped there; confidentiality on Windows rests on the account's own profile ACLs instead.
+`context_server.platform_support` holds every platform branch behind this.
+
 ## Local development
 
-Requirements: Python 3.12 or 3.13. On macOS, create a development environment with:
+Requirements: Python 3.12 or 3.13, on macOS, Linux or Windows.
+
+With `uv`, on any of the three:
+
+```sh
+uv sync --locked --extra dev
+uv run pytest
+uv run ruff check .
+uv run mypy src
+```
+
+Without `uv`, on macOS or Linux:
 
 ```sh
 python3.12 -m venv .venv
@@ -38,6 +68,12 @@ python3.12 -m venv .venv
 .venv/bin/ruff check .
 .venv/bin/mypy src
 ```
+
+The equivalent on Windows PowerShell uses `.venv\Scripts\` in place of `.venv/bin/`.
+
+The rest of this document spells paths as `.venv/bin/<command>`, which is the macOS and
+Linux layout; read them as `.venv\Scripts\<command>` on Windows, or run the same command
+through `uv run`.
 
 If Python was installed by `uv`, add `~/.local/bin` to your `PATH` when needed.
 `pyproject.toml` and `uv.lock` are the dependency sources of truth.
@@ -281,8 +317,14 @@ mapping. Revoking the GitHub OAuth app grant itself remains a separate action in
 
 ## Gate 0 status
 
-On macOS, all 97 automated tests pass, including the initial memory service, configuration,
-and MCP cross-provider workflow tests. A local server process has completed synthetic
+The suite has 97 automated tests, covering the memory service, configuration, and MCP
+cross-provider workflows. All 97 were recorded passing on macOS before the cross-platform
+changes; they have not been re-run on macOS since, and the CI matrix described under
+[Supported platforms](#supported-platforms) is what establishes the three-platform result.
+On Windows, 92 pass and 5 are skipped — the POSIX file-permission and symbolic-link checks,
+which that platform cannot express — on both Python 3.12 and 3.13.
+
+A local server process has completed synthetic
 authenticated MCP round trips with Codex, Claude, and Copilot provider credentials.
 Missing/invalid credentials and unexpected Host/Origin headers were rejected. The real
 FastEmbed model loaded locally and returned 384-dimensional embeddings; a real-model hybrid

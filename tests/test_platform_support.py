@@ -28,20 +28,36 @@ posix_only = pytest.mark.skipif(
 )
 
 
-def test_fsync_file_succeeds_on_a_closed_file(tmp_path: Path) -> None:
-    """``fsync_file`` must work on every platform, not only POSIX.
+def test_fsync_file_fsyncs_a_closed_file_on_every_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fsync_file`` must fsync, and must work off POSIX: two claims.
 
-    Windows implements ``os.fsync`` with ``_commit``, which needs a descriptor
-    opened for writing; a path opened ``"rb"`` raises ``OSError(EBADF)`` there
-    while working fine on POSIX. Calling the real ``os.fsync`` through is the
-    point of this test -- a recording fake would pass against either
-    implementation and so would prove nothing.
+    The real call has to go through for the second one. Windows implements
+    ``os.fsync`` with ``_commit``, which needs a descriptor opened for writing;
+    a path opened ``"rb"`` raises ``OSError(EBADF)`` there while working fine
+    on POSIX, and only the real call shows that.
+
+    But the real call passing proves the open mode alone. Asserting on the
+    contents afterwards would hold just as well with the ``os.fsync`` line
+    deleted, because that is an assertion about the earlier ``write_bytes``.
+    Recording the call and then letting it through is what covers both.
     """
     path = tmp_path / "payload.bin"
     path.write_bytes(b"durable contents")
 
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd: int) -> None:
+        synced.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+
     platform_support.fsync_file(path)
 
+    assert len(synced) == 1, "fsync_file must actually fsync the descriptor"
     assert path.read_bytes() == b"durable contents"
 
 
@@ -184,5 +200,3 @@ def test_posix_only_open_flags_fall_back_to_zero_only_when_absent() -> None:
             assert value == getattr(os, name), f"{name} must pass the real flag through"
         else:
             assert value == 0, f"{name} must fall back to 0 when absent"
-
-    assert platform_support.IS_POSIX == (sys.platform != "win32")

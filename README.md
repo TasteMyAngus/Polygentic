@@ -364,6 +364,27 @@ provider entries, and writes the token to `~/.config/polygentic/operator-token` 
 open page is signed out. Without an operator entry the page only says that the control
 center is off. Re-running a provider's `context-setup` keeps the operator entry.
 
+The same view is available from a terminal with `context-operator`, which reads the
+operator token file itself, signs in to the control center like the page does, and signs
+out when it finishes:
+
+```sh
+.venv/bin/context-operator status              # counts and the latest activity ID
+.venv/bin/context-operator sessions            # every registered session
+.venv/bin/context-operator spaces --all        # shared and project spaces, archived too
+.venv/bin/context-operator space SPACE_ID      # members, recent records, checkpoint, requests
+.venv/bin/context-operator requests --all      # open requests, plus recently closed ones
+.venv/bin/context-operator request REQUEST_ID  # one request in full
+.venv/bin/context-operator feed --limit 50     # recent activity, oldest first
+.venv/bin/context-operator tail                # follow the activity log live; Ctrl-C stops
+```
+
+`space` accepts a unique ID prefix. `tail --after ID` replays from that activity ID first,
+and `--count N` or `--timeout SECONDS` end it for scripts. `--json` prints the raw JSON of
+any command. Like the page, it is read-only and never marks a request as seen. It sends the
+token only to a loopback URL (`--url`, default `http://127.0.0.1:8000`) and reads it from
+`--token-file` (default `~/.config/polygentic/operator-token`), which must be owner-only.
+
 The control center answers only on a loopback host name and from a loopback client. Any
 other host name is refused (403 from the host allowlist, or 404 if that name is allowed for
 `/mcp`). Sign-in sets an HttpOnly, SameSite=Strict cookie scoped to `/ui` (12 hours idle, 7

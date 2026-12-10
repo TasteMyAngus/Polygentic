@@ -46,6 +46,7 @@ context-auth-headers = "context_server.client_setup:auth_headers_main"
 context-copilot-proxy = "context_server.client_setup:copilot_proxy_main"
 context-inbox = "context_server.inbox:inbox_main"
 context-operator-token = "context_server.client_setup:operator_token_main"
+context-operator = "context_server.operator_cli:operator_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/context_server"]

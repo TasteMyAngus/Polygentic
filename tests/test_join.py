@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -17,7 +18,10 @@ import pytest
 from starlette.applications import Starlette
 
 from context_server import join as join_module
-from context_server.client_setup import ClientSetupError, _claude_server_entry
+from context_server.client_setup import (
+    ClientSetupError,
+    _windows_helper_command,
+)
 from context_server.config import ProviderCredential, Settings
 from context_server.join import (
     hub_origin,
@@ -115,48 +119,73 @@ async def test_codex_joins_the_hub_as_its_machine(tmp_path: Path, helper: Path) 
     assert token not in codex_config.read_text(encoding="utf-8")
 
 
+class FakeClaude:
+    """Stands in for the claude CLI that _configure_claude runs."""
+
+    def __init__(self, returncode: int = 0) -> None:
+        self.calls: list[list[str]] = []
+        self.returncode = returncode
+
+    def run(self, arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.calls.append(arguments)
+        return subprocess.CompletedProcess(arguments, self.returncode, "", "")
+
+
 @pytest.mark.asyncio
 async def test_claude_joins_with_a_header_helper_for_this_machine(
     tmp_path: Path, helper: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    configured: list[dict[str, str] | None] = []
-
-    def configure(
-        executable: str, config: Path, helper_path: Path, entry: dict[str, str] | None = None
-    ) -> None:
-        configured.append(entry)
-
-    monkeypatch.setattr(join_module, "_configure_claude", configure)
+    claude = FakeClaude()
+    monkeypatch.setattr("context_server.client_setup.subprocess.run", claude.run)
     app, database = _hub()
     async with app.router.lifespan_context(app):
         code = database.create_enrollment(
             "laptop", "claude", FIFTEEN_MINUTES, new_machine=True
         ).code
-        await join(
+        machine = await join(
             "claude",
             ORIGIN,
             code,
             home=tmp_path / "home",
             claude_config=tmp_path / "claude.json",
-            claude_executable="claude",
+            claude_executable="/usr/local/bin/claude",
             auth_helper=helper,
             http_factory=_factory(app),
         )
-    [entry] = configured
-    assert entry is not None
-    assert entry["url"] == f"{ORIGIN}/mcp"
-    assert entry["headersHelper"].endswith("--provider claude")
+    assert machine == "laptop"
+    [arguments] = claude.calls
+    assert arguments[:6] == [
+        "/usr/local/bin/claude",
+        "mcp",
+        "add-json",
+        "--scope",
+        "user",
+        "polygentic",
+    ]
+    entry = json.loads(arguments[6])
+    expected_helper = (
+        _windows_helper_command(helper, ["--provider", "claude"])
+        if sys.platform == "win32"
+        else shlex.join([str(helper), "--provider", "claude"])
+    )
+    assert entry == {"type": "http", "url": f"{ORIGIN}/mcp", "headersHelper": expected_helper}
+    token = remote_token_path(tmp_path / "home", "claude").read_text(encoding="ascii").strip()
+    assert token not in arguments[6]
 
 
 @pytest.mark.asyncio
-async def test_a_code_for_another_provider_saves_nothing(tmp_path: Path, helper: Path) -> None:
+async def test_a_code_for_another_provider_is_kept_for_that_provider(
+    tmp_path: Path, helper: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app, database = _hub()
     home = tmp_path / "home"
+    claude = FakeClaude()
+    monkeypatch.setattr("context_server.client_setup.subprocess.run", claude.run)
     async with app.router.lifespan_context(app):
         code = database.create_enrollment(
             "windows-pc", "claude", FIFTEEN_MINUTES, new_machine=True
         ).code
-        with pytest.raises(ClientSetupError, match="was for claude"):
+        with pytest.raises(ClientSetupError, match="was for claude.*join claude --server"):
             await join(
                 "codex",
                 ORIGIN,
@@ -166,9 +195,96 @@ async def test_a_code_for_another_provider_saves_nothing(tmp_path: Path, helper:
                 auth_helper=helper,
                 http_factory=_factory(app),
             )
-    assert not remote_token_path(home, "claude").exists()
-    assert not remote_token_path(home, "codex").exists()
-    assert not (home / "config.toml").exists()
+        assert not remote_token_path(home, "codex").exists()
+        assert not (home / "config.toml").exists()
+
+        # The spent code's token finishes the Claude join without a new code.
+        machine = await join(
+            "claude",
+            ORIGIN,
+            None,
+            home=home,
+            claude_config=tmp_path / "claude.json",
+            claude_executable="claude",
+            auth_helper=helper,
+            http_factory=_factory(app),
+        )
+    assert machine == "windows-pc"
+    assert len(claude.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_join_that_fails_after_the_code_is_spent_can_be_finished(
+    tmp_path: Path, helper: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, database = _hub()
+    home = tmp_path / "home"
+    refusing = FakeClaude(returncode=1)
+    monkeypatch.setattr("context_server.client_setup.subprocess.run", refusing.run)
+    real_whoami = join_module._whoami
+    whoami_failures = [ClientSetupError("The hub did not accept this machine's token")]
+
+    async def flaky_whoami(*args: object, **kwargs: object) -> dict[str, object]:
+        if whoami_failures:
+            raise whoami_failures.pop()
+        return await real_whoami(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(join_module, "_whoami", flaky_whoami)
+    options = {
+        "home": home,
+        "claude_config": tmp_path / "claude.json",
+        "claude_executable": "claude",
+        "auth_helper": helper,
+        "http_factory": _factory(app),
+    }
+    async with app.router.lifespan_context(app):
+        code = database.create_enrollment(
+            "windows-pc", "claude", FIFTEEN_MINUTES, new_machine=True
+        ).code
+        with pytest.raises(ClientSetupError, match="token is saved.*join claude --server"):
+            await join("claude", ORIGIN, code, **options)  # type: ignore[arg-type]
+        assert refusing.calls == []
+        assert remote_token_path(home, "claude").exists()
+
+        with pytest.raises(ClientSetupError, match="refused the MCP configuration.*saved"):
+            await join("claude", ORIGIN, None, **options)  # type: ignore[arg-type]
+        assert len(refusing.calls) == 1
+
+        working = FakeClaude()
+        monkeypatch.setattr("context_server.client_setup.subprocess.run", working.run)
+        machine = await join("claude", ORIGIN, None, **options)  # type: ignore[arg-type]
+    assert machine == "windows-pc"
+    assert len(working.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_finishing_a_join_needs_a_saved_token(tmp_path: Path, helper: Path) -> None:
+    with pytest.raises(ClientSetupError, match="no saved codex token"):
+        await join(
+            "codex",
+            ORIGIN,
+            None,
+            home=tmp_path / "home",
+            codex_config=tmp_path / "config.toml",
+            auth_helper=helper,
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="execute permission is a POSIX mode bit")
+@pytest.mark.asyncio
+async def test_a_helper_that_cannot_run_is_found_before_the_code_is_spent(
+    tmp_path: Path, helper: Path
+) -> None:
+    helper.chmod(0o600)
+    with pytest.raises(ClientSetupError, match="not installed as a program"):
+        await join(
+            "codex",
+            ORIGIN,
+            "AAAA-AAAA-AAAA",
+            home=tmp_path / "home",
+            codex_config=tmp_path / "config.toml",
+            auth_helper=helper,
+        )
 
 
 @pytest.mark.asyncio
@@ -277,6 +393,12 @@ async def test_an_unreachable_hub_is_named(tmp_path: Path, helper: Path) -> None
         f"https://{HUB}?x=1",
         f"https://{HUB}:notaport",
         "hub-name",
+        'https://hu"b.example',
+        "https://R&D.example",
+        "https://hub..example",
+        "https://-hub.example",
+        "https://[::1]",
+        "https://hüb.example",
     ],
 )
 def test_the_hub_address_must_be_a_bare_https_origin(server: str) -> None:
@@ -286,6 +408,24 @@ def test_the_hub_address_must_be_a_bare_https_origin(server: str) -> None:
 
 def test_the_hub_address_is_normalized() -> None:
     assert hub_origin(f"  https://{HUB.upper()}/ ") == f"https://{HUB}"
+    assert hub_origin(f"https://{HUB}:443") == f"https://{HUB}"
+    assert hub_origin(f"https://{HUB}.") == f"https://{HUB}"
+    assert hub_origin(f"https://{HUB}.:8443") == f"https://{HUB}:8443"
+
+
+@pytest.mark.asyncio
+async def test_a_host_name_the_network_cannot_encode_is_reported(
+    tmp_path: Path, helper: Path
+) -> None:
+    with pytest.raises(ClientSetupError, match="Could not reach the hub"):
+        await join(
+            "codex",
+            "https://xn--a.example",
+            "AAAA-AAAA-AAAA",
+            home=tmp_path / "home",
+            codex_config=tmp_path / "config.toml",
+            auth_helper=helper,
+        )
 
 
 def test_remote_auth_headers_prints_this_machines_token(
@@ -303,10 +443,94 @@ def test_remote_auth_headers_prints_this_machines_token(
     assert json.loads(capsys.readouterr().out) == {"Authorization": "Bearer machine-token"}
 
 
-def test_windows_claude_helper_command_uses_windows_quoting() -> None:
-    helper = Path("C:/Users/Joe Smith/.venv/Scripts/context-remote-auth-headers.exe")
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"C:\Users\%USERNAME%\Scripts\helper.exe",
+        r"C:\Users\Joe!\Scripts\helper.exe",
+        r"C:\Users\Joe\"x\helper.exe",
+        r"C:\Users\$HOME\helper.exe",
+        r"C:\Users\`x`\helper.exe",
+        r"\\server\share\helper.exe",
+        "C:\\Users\\Joe\nx\\helper.exe",
+    ],
+)
+def test_a_windows_helper_path_a_shell_would_change_is_refused(path: str) -> None:
+    with pytest.raises(ClientSetupError, match="characters that a shell would change"):
+        _windows_helper_command(Path(path), ["--provider", "claude"])
 
-    command = _claude_server_entry(helper, f"{ORIGIN}/mcp", windows=True)["headersHelper"]
 
-    assert command == subprocess.list2cmdline([str(helper), "--provider", "claude"])
-    assert command.startswith('"')
+def test_a_windows_helper_command_quotes_the_path_for_cmd_and_bash() -> None:
+    command = _windows_helper_command(
+        Path(r"C:\Users\R&D (x) ^y\Scripts\helper.exe"), ["--provider", "claude"]
+    )
+    assert command == r'"C:\Users\R&D (x) ^y\Scripts\helper.exe" --provider claude'
+
+
+def _run_through_shells(command: str, cwd: Path) -> list[list[str]]:
+    """Run a command line the way Claude Code runs headersHelper on Windows, and in Git Bash."""
+    outputs = []
+    # Node's child_process runs a shell command as: cmd.exe /d /s /c "<command>"
+    cmd = subprocess.run(
+        f'cmd.exe /d /s /c "{command}"', cwd=cwd, capture_output=True, text=True, check=True
+    )
+    outputs.append(json.loads(cmd.stdout))
+    git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin/bash.exe"
+    if git_bash.is_file():
+        bash = subprocess.run(
+            [str(git_bash), "-c", command], cwd=cwd, capture_output=True, text=True, check=True
+        )
+        outputs.append(json.loads(bash.stdout))
+    return outputs
+
+
+def test_a_windows_helper_command_runs_through_cmd_from_an_awkward_folder(
+    tmp_path: Path,
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("runs the command through cmd.exe")
+    else:
+        import _winapi
+
+        # A junction gives the real interpreter a folder name full of cmd.exe metacharacters.
+        awkward = tmp_path / "R&D (x) ^y;z"
+        _winapi.CreateJunction(sys.base_prefix, str(awkward))
+        interpreter = awkward / "python.exe"
+        assert interpreter.is_file()
+        (tmp_path / "probe.py").write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8"
+        )
+
+        command = _windows_helper_command(interpreter, ["probe.py", "--provider", "claude"])
+
+        for arguments in _run_through_shells(command, tmp_path):
+            assert arguments == ["--provider", "claude"]
+
+
+def test_join_main_asks_for_the_code_unless_a_saved_token_can_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[str | None] = []
+
+    async def fake_join(client: str, server: str, code: str | None) -> str:
+        calls.append(code)
+        return "windows-pc"
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(join_module, "join", fake_join)
+    monkeypatch.setattr("context_server.join.getpass.getpass", lambda prompt: " ABCD-EFGH-JKMN ")
+
+    join_module.join_main(["claude", "--server", ORIGIN])
+
+    remote_token_path(tmp_path, "claude").parent.mkdir(parents=True, mode=0o700)
+    for path, text in (
+        (remote_token_path(tmp_path, "claude"), "token\n"),
+        (remote_server_path(tmp_path), json.dumps({"version": 1, "origin": ORIGIN})),
+    ):
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o600)
+    join_module.join_main(["claude", "--server", ORIGIN])
+    join_module.join_main(["claude", "--server", ORIGIN, "--code", "PQRS-TVWX-YZ23"])
+
+    assert calls == ["ABCD-EFGH-JKMN", None, "PQRS-TVWX-YZ23"]
+    assert "Claude on windows-pc is connected" in capsys.readouterr().out

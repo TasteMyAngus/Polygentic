@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import plistlib
+import re
 import secrets
 import shlex
 import shutil
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
@@ -259,13 +261,44 @@ def _configure_codex(config_path: Path, helper_path: Path) -> None:
         _atomic_write(config_path, updated_contents)
 
 
+# Characters that cmd.exe or a POSIX shell still acts on inside double quotes.
+_WINDOWS_UNSAFE_PATH_CHARACTERS = frozenset('"%!$`')
+_PLAIN_ARGUMENT = re.compile(r"[A-Za-z0-9_.=-]+")
+
+
+def _windows_helper_command(helper_path: Path, arguments: Sequence[str]) -> str:
+    """A command line that cmd.exe and Git Bash both read as the helper and its arguments.
+
+    Claude Code runs headersHelper through a shell, which on Windows is cmd.exe. Inside double
+    quotes cmd.exe treats ``& | < > ( ) ^`` and spaces as text but still expands ``%NAME%``
+    (and ``!NAME!`` under delayed expansion), while a POSIX shell still acts on ``$``, a
+    backquote and a backslash before a backslash or quote. A path with any of those is
+    refused: escaping it for one shell would break it in the other.
+    """
+    path = str(helper_path)
+    if (
+        any(c in _WINDOWS_UNSAFE_PATH_CHARACTERS or ord(c) < 32 for c in path)
+        or "\\\\" in path
+        or path.endswith("\\")
+    ):
+        raise ClientSetupError(
+            f"The helper path {path} contains characters that a shell would change; "
+            "install Polygentic in a folder whose path has no \" % ! $ ` characters"
+        )
+    if not all(_PLAIN_ARGUMENT.fullmatch(argument) for argument in arguments):
+        raise ValueError("helper arguments must be plain words")
+    return " ".join([f'"{path}"', *arguments])
+
+
 def _claude_server_entry(
     helper_path: Path, endpoint: str = _ENDPOINT, *, windows: bool = False
 ) -> dict[str, str]:
     # Claude Code runs headersHelper through the platform's shell, so quote for that shell.
-    arguments = [str(helper_path), "--provider", "claude"]
+    arguments = ["--provider", "claude"]
     helper_command = (
-        subprocess.list2cmdline(arguments) if windows else shlex.join(arguments)
+        _windows_helper_command(helper_path, arguments)
+        if windows
+        else shlex.join([str(helper_path), *arguments])
     )
     return {
         "type": "http",
@@ -660,7 +693,12 @@ def setup_main() -> None:
         description=(
             "Configure a local MCP client and start the private loopback Polygentic service "
             "with owner-only credentials."
-        )
+        ),
+        epilog=(
+            "To connect this machine to a Polygentic hub on another machine instead, run "
+            "context-setup join {claude,codex} --server https://HUB (see context-setup join "
+            "--help)."
+        ),
     )
     parser.add_argument("client", choices=("codex", "claude", "copilot"))
     parser.add_argument(

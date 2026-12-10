@@ -200,3 +200,107 @@ def test_posix_only_open_flags_fall_back_to_zero_only_when_absent() -> None:
             assert value == getattr(os, name), f"{name} must pass the real flag through"
         else:
             assert value == 0, f"{name} must fall back to 0 when absent"
+
+
+def test_restrict_to_owner_by_path_does_not_raise_on_any_platform(tmp_path: Path) -> None:
+    """The path form, for files another library holds open, must be portable too."""
+    path = tmp_path / "any-platform"
+    path.write_bytes(b"x")
+
+    platform_support.restrict_to_owner(path, 0o600)
+
+
+@posix_only
+def test_restrict_to_owner_by_path_applies_a_mode_the_file_did_not_already_have(
+    tmp_path: Path,
+) -> None:
+    """The path form is what keeps a database SQLite created off the umask's mode."""
+    path = tmp_path / "restricted"
+    path.write_bytes(b"x")
+    path.chmod(0o644)
+
+    platform_support.restrict_to_owner(path, 0o600)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@posix_only
+def test_atomic_write_applies_the_requested_mode(tmp_path: Path) -> None:
+    """Ask for a mode ``mkstemp`` does not already give, so the restriction is visible.
+
+    ``mkstemp`` creates at 0o600, which is also the default ``mode``, so a
+    0o600 assertion holds whether or not ``atomic_write`` restricts anything.
+    """
+    target = tmp_path / "read-only.json"
+
+    platform_support.atomic_write(target, b"{}\n", mode=0o400)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o400
+
+
+def test_atomic_write_replaces_an_existing_file_and_leaves_nothing_else_behind(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_bytes(b"old\n")
+
+    platform_support.atomic_write(target, b"new\n")
+
+    assert target.read_bytes() == b"new\n"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_atomic_write_removes_its_temporary_file_and_keeps_the_old_one_when_the_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_bytes(b"old\n")
+
+    def failing_replace(src: str | Path, dst: str | Path) -> None:
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+    with pytest.raises(OSError, match="simulated rename failure"):
+        platform_support.atomic_write(target, b"new\n")
+
+    assert target.read_bytes() == b"old\n"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_atomic_write_fsyncs_the_file_before_replacing_and_the_directory_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin the durability order, which nothing else in the suite asserted.
+
+    Reducing either fsync to a no-op, or moving ``os.replace`` ahead of the
+    file fsync, leaves every other assertion about these files green: the
+    contents are already in the page cache and every reader goes back through
+    the same filesystem. Only the call order distinguishes a durable write from
+    one that merely looks durable.
+    """
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def recording_fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def recording_replace(src: str | Path, dst: str | Path) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "replace", recording_replace)
+
+    target = tmp_path / "durable.json"
+    platform_support.atomic_write(target, b"{}\n")
+
+    assert target.read_bytes() == b"{}\n"
+    if os.name == "posix":
+        assert events == ["fsync", "replace", "fsync"]
+    else:
+        # fsync_directory is a documented no-op on Windows, which cannot open a
+        # directory as a descriptor. The file fsync and the replace still run.
+        assert events == ["fsync", "replace"]

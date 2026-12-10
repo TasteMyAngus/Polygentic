@@ -1,5 +1,6 @@
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -89,8 +90,14 @@ def test_local_session_state_rejects_broad_file_permissions(tmp_path: Path) -> N
         store.load("chat-3", "http://127.0.0.1:8000/mcp", "codex", workspace)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX symbolic links are unavailable")
-def test_local_session_state_rejects_symbolic_links(tmp_path: Path) -> None:
+def test_local_session_state_rejects_symbolic_links(
+    tmp_path: Path, symlink_or_skip: Callable[[Path, Path], None]
+) -> None:
+    """The ``lstat`` guard is live on Windows too, so this runs wherever symlinks can be made.
+
+    It used to skip on every Windows machine. ``os.lstat`` reports a symlink
+    there as well, so the skip discarded coverage of a guard that runs.
+    """
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     state_dir = tmp_path / "client-state"
@@ -100,7 +107,7 @@ def test_local_session_state_rejects_symbolic_links(tmp_path: Path) -> None:
     state_file.unlink()
     link_target = tmp_path / "link-target"
     link_target.write_text("{}", encoding="utf-8")
-    state_file.symlink_to(link_target)
+    symlink_or_skip(state_file, link_target)
 
     with pytest.raises(ClientStateError, match="non-symlink"):
         store.load("chat-4", "http://127.0.0.1:8000/mcp", "codex", workspace)

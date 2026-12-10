@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -16,29 +16,6 @@ from context_server.storage import (
     MemoryNotFoundError,
     MemoryStorageError,
 )
-
-
-def _require_symlinks(link: Path, target: Path) -> None:
-    """Point ``link`` at ``target``, or skip the calling test.
-
-    Windows permits symlink creation only for an account holding
-    SeCreateSymbolicLinkPrivilege, which Developer Mode or elevation grants.
-    ``Path.is_symlink()`` detects symlinks wherever they exist, so the two
-    symlink guards in ``storage`` are live code on Windows; guarding their
-    tests on the platform discarded that coverage for every Windows machine,
-    including one that can create them.
-
-    The attempt is made on the path the test will really use. A probe in the
-    system temp directory can land on a different filesystem from pytest's base
-    temp directory -- with ``--basetemp`` or a ``TMPDIR`` set for one and not
-    the other -- and then reports "available" for a path that cannot take a
-    symlink. Skipping from inside the test also keeps such a failure a skip
-    rather than a collection error for every test in this file.
-    """
-    try:
-        link.symlink_to(target)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"cannot create a symbolic link at {link}: {exc}")
 
 
 class BackupEmbedder:
@@ -229,7 +206,9 @@ async def test_backup_and_restore_cli_use_explicit_data_directories(
         restored.close()
 
 
-def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
+def test_backup_to_rejects_a_symlinked_destination(
+    tmp_path: Path, symlink_or_skip: Callable[[Path, Path], None]
+) -> None:
     """``backup_to``'s symlink guard, visibly covered or visibly skipped.
 
     This assertion used to sit inside a larger test behind an
@@ -244,7 +223,7 @@ def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
         if os.name == "posix":
             symlink_target.chmod(0o600)
         symlink = tmp_path / "backup-symlink.sqlite3"
-        _require_symlinks(symlink, symlink_target)
+        symlink_or_skip(symlink, symlink_target)
 
         with pytest.raises(MemoryStorageError, match="symbolic link"):
             database.backup_to(symlink)
@@ -252,7 +231,9 @@ def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
         database.close()
 
 
-def test_restore_from_backup_rejects_a_symlinked_source(tmp_path: Path) -> None:
+def test_restore_from_backup_rejects_a_symlinked_source(
+    tmp_path: Path, symlink_or_skip: Callable[[Path, Path], None]
+) -> None:
     """The matching guard in ``restore_from_backup``.
 
     It runs before anything touches the destination directory, so the
@@ -262,7 +243,7 @@ def test_restore_from_backup_rejects_a_symlinked_source(tmp_path: Path) -> None:
     invalid_backup.write_bytes(b"not a SQLite database")
     os.chmod(invalid_backup, 0o600)
     invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
-    _require_symlinks(invalid_symlink, invalid_backup)
+    symlink_or_skip(invalid_symlink, invalid_backup)
 
     with pytest.raises(MemoryStorageError, match="symbolic link"):
         MemoryDatabase.restore_from_backup(

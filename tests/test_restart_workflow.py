@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.client.client import CallToolResult
 from fastmcp.client.transports import StreamableHttpTransport
 
 from context_server.client_state import SessionStateStore
@@ -119,7 +120,7 @@ def _stop_server(process: subprocess.Popen[str]) -> None:
         process.communicate()
 
 
-def _structured(result: Any) -> dict[str, Any]:
+def _structured(result: CallToolResult) -> dict[str, Any]:
     assert result.structured_content is not None
     return result.structured_content
 

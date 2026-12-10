@@ -204,8 +204,8 @@ class MemoryDatabase:
                     raise MemoryStorageError("SQLite could not enable WAL journaling")
                 self._connection.execute("PRAGMA synchronous = FULL")
             self._initialize_schema()
-            if self._database_path is not None and platform_support.IS_POSIX:
-                os.chmod(self._database_path, 0o600)
+            if self._database_path is not None:
+                platform_support.restrict_to_owner(self._database_path, 0o600)
         except Exception:
             if hasattr(self, "_connection"):
                 self._connection.close()
@@ -357,7 +357,7 @@ class MemoryDatabase:
                 delete=False,
             ) as temporary:
                 temporary_path = Path(temporary.name)
-                os.chmod(temporary_path, 0o600)
+                platform_support.restrict_to_owner(temporary.fileno(), 0o600)
             with self._lock:
                 self._ensure_open()
                 target = sqlite3.connect(temporary_path)
@@ -376,7 +376,6 @@ class MemoryDatabase:
             platform_support.fsync_file(temporary_path)
             os.replace(temporary_path, backup_path)
             temporary_path = None
-            os.chmod(backup_path, 0o600)
             platform_support.fsync_directory(parent)
             return backup_path
         except sqlite3.Error as exc:
@@ -487,9 +486,12 @@ class MemoryDatabase:
                 finally:
                     staged.close()
 
+                # sqlite3.connect created ready_path at the umask's mode.
+                # Restrict it before the rename, so the database never sits
+                # under its final name with group or world access.
+                platform_support.restrict_to_owner(ready_path, 0o600)
                 cls.require_stopped(data_dir)
                 os.replace(ready_path, database_path)
-                os.chmod(database_path, 0o600)
                 platform_support.fsync_directory(data_dir)
         except sqlite3.DatabaseError as exc:
             raise MemoryStorageError("Backup is not a valid SQLite database") from exc

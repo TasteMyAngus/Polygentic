@@ -280,10 +280,12 @@ archiving immediately remove access from future reads, searches, and writes whil
 stored records. An ad-hoc shared space may reference a project, but the link does not
 inherit project membership or access.
 
-Session IDs are server-generated and provider-bound, but clients sharing one provider
-credential can claim another session owned by that same provider; logical sessions are not
-a strict security boundary from one another. `list_registered_sessions` exposes only
-session IDs and provider names to support exact-session invitations. Supersession is limited
+Session IDs are server-generated and bound to a provider and a machine (see
+[Other machines](#other-machines)). Clients sharing one credential, which means the same
+provider on the same machine, can claim one another's sessions; logical sessions are not a
+strict security boundary within one machine and provider. A credential from another machine
+cannot act as them. `list_registered_sessions` exposes only session IDs, provider names and
+machine names to support exact-session invitations. Supersession is limited
 to records in the same space. Record tombstones are not implemented.
 
 ### Collaboration requests
@@ -324,10 +326,10 @@ an accidental loop rather than preventing a deliberate one. Request bodies are c
 KiB and can link up to 20 active records from the same space.
 
 Known limit: the existing session model applies to requests too. Any client holding a
-provider's credential can act as any of that provider's sessions, so it can read, claim,
+credential can act as any session of that provider on that machine, so it can read, claim,
 answer or cancel requests addressed to or sent by them. Requests stop sessions from different
-providers, and sessions outside a space, from reading each other's requests; they do not
-separate sessions that share a provider credential.
+providers or different machines, and sessions outside a space, from reading each other's
+requests; they do not separate sessions that share one credential.
 
 Nothing wakes a session yet. A request's `wake` value (`none`, `if_idle`, or `now`) is
 recorded for a later local dispatcher; today the target sees a request only at its next
@@ -340,6 +342,63 @@ exits 0 on any failure, such as an unreachable server or an older server without
 instead. See the
 [client session workflow](docs/client-workflow.md#collaboration-requests) for installing it
 as a Claude Code hook.
+
+### Other machines
+
+Agents on other machines can reach the server through a second loopback port that only a
+private-network proxy forwards to, such as Tailscale Serve on the hub. The server still binds
+only to loopback. The remote port is off unless both of these are set:
+
+```sh
+CONTEXT_SERVER_REMOTE_PORT=8001
+CONTEXT_SERVER_REMOTE_ALLOWED_HOSTS=hub-name.your-tailnet.ts.net
+```
+
+A request is remote when it arrives on that port. The server reads the port from the
+listening socket, never from a header. On the remote port the `Host` must be one of the
+remote hosts, a request with an `Origin` header is refused, and only `/mcp` and `/enroll` are
+served: the control center, OAuth and discovery routes answer 404. Remote requests share a
+budget of 300 a minute that does not count against the hub's own 600.
+
+The remote port accepts only machine credentials, and the hub's port accepts only the
+credential file's tokens (and local GitHub OAuth), so a hub token copied to another machine
+opens nothing from there. A machine credential belongs to one machine and one provider. Only
+its SHA-256 digest is stored, in the database, and it is checked on every call, so revoking
+takes effect at once without a restart. Manage machines on the hub, as the account the
+server runs as:
+
+```sh
+.venv/bin/context-machine add windows-pc --provider claude   # prints a one-time code
+.venv/bin/context-machine rotate windows-pc --provider claude
+.venv/bin/context-machine revoke windows-pc
+.venv/bin/context-machine list
+```
+
+A code works once, expires after 15 minutes by default (`--minutes`, 1 to 1440), and is
+exchanged on the other machine for its token with `POST /enroll` and a JSON body
+`{"code": "..."}`. A newer code for the same machine and provider ends the older unused one.
+`rotate` keeps the current token working until the new code is used. Ten failed redemptions
+within ten minutes close enrollment for the rest of that window. `revoke` stops all of the
+machine's tokens and unused codes, cancels open requests sent by or to its sessions and
+pending invitations to or from them, and stops anyone inviting or sending requests to those
+sessions again; the sessions and their records stay, and the name cannot be added again. Every
+request is checked, so a client that is already connected is refused at its next call; an
+event stream it already holds stays open until it closes but carries no new calls. The hub itself is the
+machine `local`, and sessions from before machines existed belong to it.
+
+Every session belongs to the machine whose credential registered it, and every tool that
+takes a `session_id` checks the provider and the machine. `whoami` returns both. Sessions on
+different machines work together through shared spaces and requests, exactly as sessions of
+different providers do. Provider spaces and session spaces stay readable by every
+authenticated caller, remote machines included, as they are for every provider today. A
+provider space is shared by that provider's sessions on every machine, so only the hub's own
+sessions can write to it or supersede records in it; other machines write to their session
+spaces and to shared spaces.
+
+Client setup on the other machine (`context-setup join`) is not built yet; the
+[cross-machine design](https://claude.ai/artifact/HFxX331euHwnCGoZPU7mXm) plans it with the
+Tailscale setup in its second phase. Do not forward the remote port with Tailscale Funnel or
+any other public route.
 
 ### Control center (watch-only)
 

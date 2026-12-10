@@ -94,6 +94,7 @@ class SessionResult(BaseModel):
     session_space_id: str
     created_at: str
     last_seen_at: str
+    machine: str
 
 
 class ContextWriteResult(BaseModel):
@@ -164,6 +165,7 @@ class SupersessionResult(BaseModel):
 class RegisteredSessionResult(BaseModel):
     session_id: str
     provider: str
+    machine: str
 
 
 class SpaceMemberResult(BaseModel):
@@ -304,7 +306,11 @@ class MemoryService:
     async def list_registered_sessions(self) -> list[RegisteredSessionResult]:
         sessions = await asyncio.to_thread(self._database.list_registered_sessions)
         return [
-            RegisteredSessionResult(session_id=session.session_id, provider=session.provider)
+            RegisteredSessionResult(
+                session_id=session.session_id,
+                provider=session.provider,
+                machine=session.machine,
+            )
             for session in sessions
         ]
 
@@ -1025,6 +1031,7 @@ def _session_result(session: SessionInfo) -> SessionResult:
         session_space_id=session.session_space_id,
         created_at=session.created_at,
         last_seen_at=session.last_seen_at,
+        machine=session.machine,
     )
 
 

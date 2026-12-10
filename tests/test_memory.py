@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -737,7 +737,9 @@ async def test_persistent_store_reopens_with_sessions_and_vectors(tmp_path: Path
         second_database.close()
 
 
-def test_schema_v1_migrates_to_current_schema(tmp_path: Path) -> None:
+def test_schema_v1_migrates_to_current_schema(
+    tmp_path: Path, strip_v6_schema: Callable[[sqlite3.Connection], None]
+) -> None:
     data_dir = tmp_path / "legacy-memory"
     initial = MemoryDatabase(data_dir)
     initial.register_session("codex", "Legacy session", "legacy-registration")
@@ -768,6 +770,7 @@ def test_schema_v1_migrates_to_current_schema(tmp_path: Path) -> None:
     connection.execute("DROP TABLE supersession_requests")
     connection.execute("DROP TABLE document_status_events")
     connection.execute("DROP TABLE supersession_edges")
+    strip_v6_schema(connection)
     connection.execute("PRAGMA user_version = 1")
     connection.commit()
     connection.close()
@@ -781,7 +784,7 @@ def test_schema_v1_migrates_to_current_schema(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert version == 5
+        assert version == 6
         assert {
             "collab_requests",
             "collab_request_events",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -37,3 +38,17 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
 def symlink_or_skip() -> Callable[[Path, Path], None]:
     """``symlink_or_skip(link, target)``: make a symlink, or skip if this account cannot."""
     return _symlink_or_skip
+
+
+def _strip_v6_schema(connection: sqlite3.Connection) -> None:
+    """Remove what schema 6 added (machines), so a test can rebuild an older database."""
+    for table in ("machine_enrollments", "machine_credentials", "machines"):
+        connection.execute(f"DROP TABLE {table}")
+    connection.execute("DROP INDEX sessions_by_machine")
+    connection.execute("ALTER TABLE sessions DROP COLUMN machine")
+
+
+@pytest.fixture
+def strip_v6_schema() -> Callable[[sqlite3.Connection], None]:
+    """``strip_v6_schema(connection)``: undo schema 6 on an open database connection."""
+    return _strip_v6_schema

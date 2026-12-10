@@ -51,6 +51,10 @@ class Settings:
     data_dir: Path | None = None
     model_cache_dir: Path | None = None
     embedding_model: str = EMBEDDING_MODEL
+    # A second loopback port for other machines, reached only through a private-network
+    # proxy such as Tailscale Serve. Off unless CONTEXT_SERVER_REMOTE_PORT is set.
+    remote_port: int | None = None
+    remote_allowed_hosts: tuple[str, ...] = ()
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -68,13 +72,27 @@ class Settings:
         if not address.is_loopback:
             raise ConfigurationError("CONTEXT_SERVER_HOST must be a loopback IP address")
 
-        port_value = os.environ.get("CONTEXT_SERVER_PORT", "8000")
-        try:
-            port = int(port_value)
-        except ValueError as exc:
-            raise ConfigurationError("CONTEXT_SERVER_PORT must be an integer") from exc
-        if not 1 <= port <= 65535:
-            raise ConfigurationError("CONTEXT_SERVER_PORT must be between 1 and 65535")
+        port = _parse_port(os.environ.get("CONTEXT_SERVER_PORT", "8000"), "CONTEXT_SERVER_PORT")
+        remote_port_value = os.environ.get("CONTEXT_SERVER_REMOTE_PORT")
+        remote_hosts_value = os.environ.get("CONTEXT_SERVER_REMOTE_ALLOWED_HOSTS")
+        remote_port: int | None = None
+        remote_allowed_hosts: tuple[str, ...] = ()
+        if remote_port_value is not None and remote_port_value.strip():
+            remote_port = _parse_port(remote_port_value, "CONTEXT_SERVER_REMOTE_PORT")
+            if remote_port == port:
+                raise ConfigurationError(
+                    "CONTEXT_SERVER_REMOTE_PORT must differ from CONTEXT_SERVER_PORT"
+                )
+            if remote_hosts_value is None or not remote_hosts_value.strip():
+                raise ConfigurationError(
+                    "CONTEXT_SERVER_REMOTE_ALLOWED_HOSTS must name the host other machines "
+                    "use, such as the hub's tailnet name"
+                )
+            remote_allowed_hosts = _parse_hosts(remote_hosts_value, ())
+        elif remote_hosts_value is not None and remote_hosts_value.strip():
+            raise ConfigurationError(
+                "CONTEXT_SERVER_REMOTE_ALLOWED_HOSTS needs CONTEXT_SERVER_REMOTE_PORT"
+            )
 
         default_hosts = ("localhost", "127.0.0.1", "::1")
         allowed_hosts = _parse_hosts(os.environ.get("CONTEXT_SERVER_ALLOWED_HOSTS"), default_hosts)
@@ -111,7 +129,19 @@ class Settings:
             data_dir=data_dir,
             model_cache_dir=model_cache_dir,
             embedding_model=embedding_model,
+            remote_port=remote_port,
+            remote_allowed_hosts=remote_allowed_hosts,
         )
+
+
+def _parse_port(value: str, name: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise ConfigurationError(f"{name} must be between 1 and 65535")
+    return port
 
 
 def _load_local_github_oauth() -> LocalGitHubOAuth | None:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -786,7 +786,9 @@ async def test_reading_requests_never_writes(workspace: Workspace) -> None:
     assert connection.execute("SELECT COUNT(*) FROM collab_request_events").fetchone()[0] == 1
 
 
-def test_populated_schema_v3_migrates_to_current(tmp_path: Path) -> None:
+def test_populated_schema_v3_migrates_to_current(
+    tmp_path: Path, strip_v6_schema: Callable[[sqlite3.Connection], None]
+) -> None:
     data_dir = tmp_path / "v3-memory"
     initial = MemoryDatabase(data_dir)
     session = initial.register_session("codex", "Legacy", "legacy-registration")
@@ -803,13 +805,14 @@ def test_populated_schema_v3_migrates_to_current(tmp_path: Path) -> None:
     connection.execute("DROP TABLE activity")
     for table in ("collab_request_creations", "collab_request_events", "collab_requests"):
         connection.execute(f"DROP TABLE {table}")
+    strip_v6_schema(connection)
     connection.execute("PRAGMA user_version = 3")
     connection.commit()
     connection.close()
 
     migrated = MemoryDatabase(data_dir)
     try:
-        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 6
         indexes = {
             row["name"]
             for row in migrated._connection.execute(

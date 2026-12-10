@@ -62,7 +62,7 @@ async def test_authenticated_streamable_http_tools() -> None:
         echoed = await client.call_tool("echo", {"text": "synthetic smoke test"})
         listed = await client.list_tools()
 
-    assert identity.data == {"provider": "codex"}
+    assert identity.data == {"provider": "codex", "machine": "local"}
     assert echoed.data == {"text": "synthetic smoke test", "length": 20}
     tools = {tool.name: tool for tool in listed}
     assert set(tools) == {
@@ -512,7 +512,7 @@ async def test_local_oauth_and_bearer_auth_share_mcp_endpoint(
             )
             async with Client(transport) as client:
                 identity = await client.call_tool("whoami")
-                assert identity.data == {"provider": expected}
+                assert identity.data == {"provider": expected, "machine": "local"}
 
 
 @pytest.mark.asyncio

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+# Windows refuses symlink creation with this error when the account lacks
+# SeCreateSymbolicLinkPrivilege.
+_ERROR_PRIVILEGE_NOT_HELD = 1314
+
 
 def _symlink_or_skip(link: Path, target: Path) -> None:
-    """Point ``link`` at ``target``, or skip the calling test.
+    """Point ``link`` at ``target``, or skip if Windows withholds the privilege.
 
     Windows permits symlink creation only for an account holding
     SeCreateSymbolicLinkPrivilege, which Developer Mode or elevation grants.
@@ -16,17 +21,16 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
     their tests on the platform discarded that coverage for every Windows
     machine, including one that can create them.
 
-    The attempt is made on the path the test will really use. A probe in the
-    system temp directory can land on a different filesystem from pytest's base
-    temp directory -- with ``--basetemp`` or a ``TMPDIR`` set for one and not
-    the other -- and then reports "available" for a path that cannot take a
-    symlink. Skipping from inside the test also keeps such a failure a skip
-    rather than a collection error for every test in the file.
+    That missing privilege is the only reason to skip. Any other failure, on
+    any platform, is raised, so a broken test or a bad path fails visibly
+    instead of passing as a skip.
     """
     try:
         link.symlink_to(target)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"cannot create a symbolic link at {link}: {exc}")
+    except OSError as exc:
+        if sys.platform == "win32" and exc.winerror == _ERROR_PRIVILEGE_NOT_HELD:
+            pytest.skip(f"this Windows account may not create symbolic links: {exc}")
+        raise
 
 
 @pytest.fixture

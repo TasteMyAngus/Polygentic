@@ -202,12 +202,24 @@ def test_posix_only_open_flags_fall_back_to_zero_only_when_absent() -> None:
             assert value == 0, f"{name} must fall back to 0 when absent"
 
 
-def test_restrict_to_owner_by_path_does_not_raise_on_any_platform(tmp_path: Path) -> None:
-    """The path form, for files another library holds open, must be portable too."""
+def test_restrict_to_owner_by_path_is_a_no_op_on_windows(tmp_path: Path) -> None:
+    """The path form must leave a Windows file alone, as the descriptor form does.
+
+    On Windows ``os.chmod`` with a mode lacking the owner write bit sets the
+    read-only attribute, which would make the file awaiting ``os.replace``
+    harder to rename. Asking for 0o400 is what makes the platform guard
+    visible: without it the file comes back read-only. On POSIX the same call
+    must apply the mode.
+    """
     path = tmp_path / "any-platform"
     path.write_bytes(b"x")
 
-    platform_support.restrict_to_owner(path, 0o600)
+    platform_support.restrict_to_owner(path, 0o400)
+
+    if sys.platform == "win32":
+        assert path.stat().st_mode & stat.S_IWRITE, "the file must not become read-only"
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o400
 
 
 @posix_only

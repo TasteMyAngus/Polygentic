@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -58,9 +60,15 @@ async def test_consistent_backup_restores_records_and_search_indexes(tmp_path: P
     if os.name == "posix":
         assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
     restored_dir = tmp_path / "restored"
-    assert MemoryDatabase.restore_from_backup(backup_path, restored_dir) == (
-        restored_dir / "context.sqlite3"
-    )
+    # SQLite creates the restored file at 0o644 less the umask. Under a umask
+    # of 0o077 it would already be 0o600, and the mode assertion below would
+    # pass with the restriction in restore_from_backup removed.
+    previous_umask = os.umask(0o022)
+    try:
+        restored_path = MemoryDatabase.restore_from_backup(backup_path, restored_dir)
+    finally:
+        os.umask(previous_umask)
+    assert restored_path == restored_dir / "context.sqlite3"
     if os.name == "posix":
         assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
 
@@ -229,6 +237,34 @@ def test_backup_to_rejects_a_symlinked_destination(
             database.backup_to(symlink)
     finally:
         database.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not enforced on Windows")
+def test_backup_to_restricts_its_temporary_file_rather_than_trusting_its_creator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``backup_to`` must restrict the file itself, not rely on how it was made.
+
+    ``NamedTemporaryFile`` happens to create at 0o600, so the mode assertion in
+    the round-trip test holds with the restriction removed. Making the
+    temporary file permissive the moment it is created is what shows the
+    restriction is doing the work.
+    """
+    real_named_temporary_file = tempfile.NamedTemporaryFile
+
+    def permissive_named_temporary_file(*args: Any, **kwargs: Any) -> Any:
+        handle = real_named_temporary_file(*args, **kwargs)
+        os.chmod(handle.name, 0o644)
+        return handle
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", permissive_named_temporary_file)
+    database = MemoryDatabase(tmp_path / "source")
+    try:
+        backup_path = database.backup_to(tmp_path / "backup.sqlite3")
+    finally:
+        database.close()
+
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
 
 
 def test_restore_from_backup_rejects_a_symlinked_source(

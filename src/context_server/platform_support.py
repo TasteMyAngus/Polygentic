@@ -76,12 +76,13 @@ def restrict_to_owner(target: int | Path, mode: int) -> None:
     window in which the file exists under its final name with a more permissive
     mode.
 
-    Pass a path only for a file that another library created and still holds
-    open, such as a database ``sqlite3.connect`` made at the umask's mode. Do
-    not open a second descriptor to such a file just to call this: on POSIX,
-    closing any descriptor for a file releases every advisory lock this
-    process holds on it, including SQLite's. A path is followed if it is a
-    symbolic link, so callers check that it is not one first.
+    Pass a path for a file another library created, such as a database
+    ``sqlite3.connect`` made at the umask's mode, whether or not that library
+    still holds it open. While it does, do not open a second descriptor just to
+    call this: on POSIX, closing any descriptor for a file releases every
+    advisory lock this process holds on it, including SQLite's. A path is
+    followed if it is a symbolic link, so callers check that it is not one
+    first.
 
     Does nothing on Windows. Python 3.12 has no ``os.fchmod`` there, and the
     only part of a POSIX mode that ``os.chmod`` can express is the read-only
@@ -111,9 +112,7 @@ def atomic_write(path: Path, contents: bytes, *, mode: int = 0o600) -> None:
     whatever is at ``path``, including a symbolic link, which ``os.replace``
     swaps out rather than following.
     """
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary_path = Path(temporary_name)
     try:
         # os.fdopen owns the descriptor from here on, so it is closed even if

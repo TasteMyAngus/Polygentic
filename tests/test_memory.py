@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
+import stat
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -406,7 +409,7 @@ async def test_supersession_is_idempotent_and_history_is_opt_in() -> None:
             record_type="decision",
             idempotency_key="supersession-new",
         )
-        request = {
+        request: dict[str, Any] = {
             "provider": "codex",
             "session_id": session.session_id,
             "newer_document_id": newer.document_id,
@@ -810,15 +813,36 @@ def test_database_rejects_a_python_without_sqlite_extension_support(
     class ConnectionWithoutExtensions(sqlite3.Connection):
         """A connection missing the attribute, as such a build produces."""
 
+        # A property replacing a method is the point: it makes hasattr() false.
         @property
-        def enable_load_extension(self) -> object:  # pragma: no cover - raises
-            raise AttributeError("enable_load_extension")
+        def enable_load_extension(self) -> object:  # type: ignore[override]
+            raise AttributeError("enable_load_extension")  # pragma: no cover - raises
 
-    def connect_without_extensions(*args: object, **kwargs: object) -> sqlite3.Connection:
-        kwargs["factory"] = ConnectionWithoutExtensions
-        return real_connect(*args, **kwargs)  # type: ignore[arg-type]
+    def connect_without_extensions(database: str, **kwargs: Any) -> sqlite3.Connection:
+        return real_connect(database, factory=ConnectionWithoutExtensions, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", connect_without_extensions)
 
     with pytest.raises(MemoryStorageError, match="cannot load SQLite extensions"):
         MemoryDatabase()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not enforced on Windows")
+def test_database_file_is_owner_only_even_under_a_permissive_umask(tmp_path: Path) -> None:
+    """SQLite creates the database at 0o644 less the umask, so it must be restricted.
+
+    The umask is set for the test because under a umask of 0o077 SQLite would
+    already create the file at 0o600, and this would pass with the
+    restriction removed.
+    """
+    previous_umask = os.umask(0o022)
+    try:
+        database = MemoryDatabase(tmp_path / "data")
+    finally:
+        os.umask(previous_umask)
+    try:
+        mode = stat.S_IMODE((tmp_path / "data" / "context.sqlite3").stat().st_mode)
+    finally:
+        database.close()
+
+    assert mode == 0o600

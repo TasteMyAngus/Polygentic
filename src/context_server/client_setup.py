@@ -13,7 +13,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import tomllib
 from pathlib import Path
 
@@ -87,18 +86,7 @@ def _atomic_write(path: Path, contents: bytes, *, mode: int = 0o600) -> None:
         if not platform_support.owned_by_current_user(existing):
             raise ClientSetupError(f"File must be owned by the current user: {path}")
 
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "wb") as temporary_file:
-            platform_support.restrict_to_owner(temporary_file.fileno(), mode)
-            temporary_file.write(contents)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        os.replace(temporary_path, path)
-        platform_support.fsync_directory(path.parent)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+    platform_support.atomic_write(path, contents, mode=mode)
 
 
 def _read_client_token(path: Path) -> str:

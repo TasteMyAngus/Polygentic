@@ -31,7 +31,7 @@ never put it in a repository or agent-visible instructions.
 The server and every command that works with the local database run on macOS, Linux and
 Windows: `context-server`, `context-session-state`, `context-backup`, `context-restore`,
 `context-reindex` and `context-evaluate-retrieval`. GitHub Actions runs the test suite,
-`ruff check` and `mypy src` on all three operating systems: Python 3.12 and 3.13 on Linux
+`ruff check` and `mypy src tests` on all three operating systems: Python 3.12 and 3.13 on Linux
 and Windows, and Python 3.12 on macOS, which is the version the deployment host runs. Only
 one macOS runner is available to this repository at a time, so asking for two gets one of
 them cancelled. The type check runs on every job because `mypy` resolves `sys.platform` for
@@ -78,7 +78,7 @@ With `uv`, on any of the three:
 uv sync --locked --extra dev
 uv run pytest
 uv run ruff check .
-uv run mypy src
+uv run mypy src tests
 ```
 
 Without `uv`, on macOS or Linux:
@@ -89,7 +89,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install --no-deps -e .
 .venv/bin/pytest
 .venv/bin/ruff check .
-.venv/bin/mypy src
+.venv/bin/mypy src tests
 ```
 
 The equivalent on Windows PowerShell uses `.venv\Scripts\` in place of `.venv/bin/`.
@@ -380,7 +380,7 @@ mapping. Revoking the GitHub OAuth app grant itself remains a separate action in
 The suite covers the memory service, configuration, and MCP cross-provider workflows. The
 CI matrix described under [Supported platforms](#supported-platforms) is what establishes
 the three-platform result: every pull request, and every push to `main`, runs the full
-suite, `ruff check` and `mypy src` on Linux, macOS and Windows, and the `ci-complete` check
+suite, `ruff check` and `mypy src tests` on Linux, macOS and Windows, and the `ci-complete` check
 passes only when every job in the matrix did. Some tests skip on Windows: most assert POSIX
 permission bits, one asserts quoting for a POSIX shell, and the symbolic-link ones run only
 where the account is allowed to create a symlink. Test counts are not quoted here because they go stale on the next

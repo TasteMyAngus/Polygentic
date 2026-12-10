@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 IS_POSIX = sys.platform != "win32"
@@ -68,21 +69,63 @@ def is_group_or_world_accessible(file_stat: os.stat_result) -> bool:
     return bool(stat.S_IMODE(file_stat.st_mode) & 0o077)
 
 
-def restrict_to_owner(fd: int, mode: int) -> None:
-    """Restrict a freshly created file to ``mode``, by descriptor.
+def restrict_to_owner(target: int | Path, mode: int) -> None:
+    """Restrict a file to ``mode``, by descriptor where there is one.
 
-    Uses the descriptor rather than the path so there is no window in which the
-    file exists under its final name with a more permissive mode.
+    Pass the descriptor of a file this process has just created, so there is no
+    window in which the file exists under its final name with a more permissive
+    mode.
 
-    Does nothing on Windows. There is no ``os.fchmod``, and the only part of a
-    POSIX mode that ``os.chmod`` can express is the read-only attribute, which
-    is not a confidentiality control and would make a file awaiting
-    ``os.replace`` harder to rename. Confidentiality on Windows rests on the
-    account's profile ACLs instead.
+    Pass a path for a file another library created, such as a database
+    ``sqlite3.connect`` made at the umask's mode, whether or not that library
+    still holds it open. While it does, do not open a second descriptor just to
+    call this: on POSIX, closing any descriptor for a file releases every
+    advisory lock this process holds on it, including SQLite's. A path is
+    followed if it is a symbolic link, so callers check that it is not one
+    first.
+
+    Does nothing on Windows. Python 3.12 has no ``os.fchmod`` there, and the
+    only part of a POSIX mode that ``os.chmod`` can express is the read-only
+    attribute, which is not a confidentiality control and would make a file
+    awaiting ``os.replace`` harder to rename. Confidentiality on Windows rests
+    on the account's profile ACLs instead.
     """
     if sys.platform == "win32":
         return
-    os.fchmod(fd, mode)
+    if isinstance(target, int):
+        os.fchmod(target, mode)
+    else:
+        os.chmod(target, mode)
+
+
+def atomic_write(path: Path, contents: bytes, *, mode: int = 0o600) -> None:
+    """Replace ``path`` with ``contents`` atomically and durably, at ``mode``.
+
+    Writes a temporary file beside ``path``, restricts it to ``mode`` by
+    descriptor before any contents arrive, flushes it to disk, renames it over
+    ``path`` and then flushes the directory entry. A reader sees the old file or
+    the new one, never a partial write, and a crash cannot leave the new name
+    pointing at contents that were not yet on disk. The temporary file is
+    removed if any step fails.
+
+    Callers check what they are about to replace first: this function replaces
+    whatever is at ``path``, including a symbolic link, which ``os.replace``
+    swaps out rather than following.
+    """
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        # os.fdopen owns the descriptor from here on, so it is closed even if
+        # restrict_to_owner raises. Restricting before fdopen would leak it.
+        with os.fdopen(fd, "wb") as temporary_file:
+            restrict_to_owner(temporary_file.fileno(), mode)
+            temporary_file.write(contents)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, path)
+        fsync_directory(path.parent)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def require_posix_uid() -> int:

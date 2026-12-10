@@ -5,7 +5,6 @@ import hashlib
 import os
 import re
 import stat
-import tempfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -166,21 +165,7 @@ class SessionStateStore:
         raw_state = (state.model_dump_json(indent=2) + "\n").encode("utf-8")
         if len(raw_state) > _MAX_STATE_BYTES:
             raise ClientStateError("Local session state exceeds the size limit")
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{path.stem}.",
-            suffix=".tmp",
-            dir=self._directory,
-        )
-        temporary_path = Path(temporary_name)
-        try:
-            with os.fdopen(fd, "wb") as temporary_file:
-                temporary_file.write(raw_state)
-                temporary_file.flush()
-                os.fsync(temporary_file.fileno())
-            os.replace(temporary_path, path)
-            platform_support.fsync_directory(self._directory)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        platform_support.atomic_write(path, raw_state)
 
 
 def _build_scope(

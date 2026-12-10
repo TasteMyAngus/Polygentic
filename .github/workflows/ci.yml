@@ -78,7 +78,7 @@ jobs:
         run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
 
       - name: Lint
-        # `ruff check` only. The tree is not `ruff format` clean (14 of 29 files
+        # `ruff check` only. The tree is not `ruff format` clean (14 of 31 files
         # would be reformatted), so adopting the formatter needs a deliberate
         # one-time commit of its own before a check like that can be enforced.
         run: uv run ruff check .
@@ -86,8 +86,10 @@ jobs:
       - name: Type-check
         # Run on every OS deliberately: mypy resolves `sys.platform` for the
         # host it runs on, so the POSIX-only and Windows-only branches are each
-        # only checked on their own platform.
-        run: uv run mypy src
+        # only checked on their own platform. The tests are checked too, under
+        # the same strict settings; with `mypy src` alone, a `type: ignore` in
+        # a test was never checked and could not be reported as unused.
+        run: uv run mypy src tests
 
       - name: Test
         # Every test uses a fake embedder, so nothing here downloads a model or

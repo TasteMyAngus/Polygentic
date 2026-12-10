@@ -1,15 +1,18 @@
 import hashlib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.client.client import CallToolResult
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.github import GitHubProvider
 from key_value.aio.stores.memory import MemoryStore
+from starlette.applications import Starlette
 
 from context_server.config import LocalGitHubOAuth, ProviderCredential, Settings
 from context_server.server import create_app
@@ -20,7 +23,7 @@ class FakeEmbedder:
         return [tuple([1.0] + [0.0] * 383) for _ in texts]
 
 
-def structured_data(result) -> dict:
+def structured_data(result: CallToolResult) -> dict[str, Any]:
     assert result.structured_content is not None
     return result.structured_content
 
@@ -117,7 +120,7 @@ async def test_authenticated_streamable_http_tools() -> None:
 
 @pytest.mark.asyncio
 async def test_mcp_memory_workflow_is_provider_bound_and_cross_provider_readable(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     codex_token = "codex-memory-test-token"
     claude_token = "claude-memory-test-token"
@@ -141,7 +144,7 @@ async def test_mcp_memory_workflow_is_provider_bound_and_cross_provider_readable
         embedder=FakeEmbedder(),
     )
 
-    def transport_for(app, token: str) -> StreamableHttpTransport:
+    def transport_for(app: Starlette, token: str) -> StreamableHttpTransport:
         def httpx_client_factory(
             headers: dict[str, str] | None = None,
             timeout: httpx.Timeout | None = None,
@@ -257,7 +260,7 @@ async def test_mcp_memory_workflow_is_provider_bound_and_cross_provider_readable
 
 
 @pytest.mark.asyncio
-async def test_mcp_shared_space_invitation_and_revoke_flow(tmp_path) -> None:
+async def test_mcp_shared_space_invitation_and_revoke_flow(tmp_path: Path) -> None:
     codex_token = "codex-shared-test-token"
     claude_token = "claude-shared-test-token"
     data_dir = tmp_path / "shared-memory"
@@ -280,7 +283,7 @@ async def test_mcp_shared_space_invitation_and_revoke_flow(tmp_path) -> None:
         embedder=FakeEmbedder(),
     )
 
-    def transport_for(app, token: str) -> StreamableHttpTransport:
+    def transport_for(app: Starlette, token: str) -> StreamableHttpTransport:
         def httpx_client_factory(
             headers: dict[str, str] | None = None,
             timeout: httpx.Timeout | None = None,

@@ -1508,7 +1508,8 @@ class MemoryDatabase:
             if space is None:
                 raise MemoryNotFoundError("Shared space not found")
             target = connection.execute(
-                "SELECT id FROM sessions WHERE id = ?", (target_session_id,)
+                f"SELECT id FROM sessions WHERE id = ? AND {self._LIVE_MACHINE}",
+                (target_session_id,),
             ).fetchone()
             if target is None:
                 raise MemoryNotFoundError("Invitation target session not found")
@@ -2073,7 +2074,8 @@ class MemoryDatabase:
                 "SELECT owner_session_id FROM spaces WHERE id = ?", (space_id,)
             ).fetchone()
             target = connection.execute(
-                "SELECT id FROM sessions WHERE id = ?", (target_session_id,)
+                f"SELECT id FROM sessions WHERE id = ? AND {self._LIVE_MACHINE}",
+                (target_session_id,),
             ).fetchone()
             if space is None or target is None:
                 raise MemoryNotFoundError("Request target session not found")
@@ -2519,6 +2521,13 @@ class MemoryDatabase:
 
     # Machines -----------------------------------------------------------------------------
 
+    # A condition on a ``sessions`` row: its machine has not been revoked. Revoked machines'
+    # sessions can no longer be invited or sent requests, since nothing could answer them.
+    _LIVE_MACHINE = (
+        "NOT EXISTS (SELECT 1 FROM machines AS lm "
+        "WHERE lm.name = sessions.machine AND lm.revoked_at IS NOT NULL)"
+    )
+
     @staticmethod
     def _secret_digest(value: str) -> str:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -2731,6 +2740,18 @@ class MemoryDatabase:
                     (now, request["id"]),
                 )
                 self._request_event(connection, str(request["id"]), None, "cancelled", now)
+            # Pending invitations to or from its sessions can never be accepted or acted on.
+            connection.execute(
+                """
+                UPDATE space_invitations SET status = 'revoked', updated_at = ?
+                WHERE status = 'pending'
+                  AND (
+                    invited_session_id IN (SELECT id FROM sessions WHERE machine = ?)
+                    OR invited_by_session_id IN (SELECT id FROM sessions WHERE machine = ?)
+                  )
+                """,
+                (now, machine, machine),
+            )
         return MachineRevocation(machine, revoked, len(requests))
 
     def list_machines(self) -> list[MachineInfo]:
@@ -2809,7 +2830,10 @@ class MemoryDatabase:
         if row is None or row["archived_at"] is not None:
             raise MemoryAccessError("Write access to the requested space is not allowed")
         if row["space_type"] == "provider":
-            if row["provider"] != provider:
+            # A provider space is shared by that provider's sessions on every machine, and
+            # its records reach the hub's agents. Only the hub's own sessions write to it;
+            # other machines write to their session spaces or to shared spaces.
+            if row["provider"] != provider or session["machine"] != LOCAL_MACHINE:
                 raise MemoryAccessError("Write access to the requested space is not allowed")
             return space_id
         if row["space_type"] == "session":

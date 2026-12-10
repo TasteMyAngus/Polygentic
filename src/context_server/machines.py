@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import math
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -69,8 +71,10 @@ class MachineTokenVerifier:
         if not token or len(token) > MAX_TOKEN_CHARACTERS:
             return None
         try:
-            credential = self._database.machine_credential(token)
-        except MemoryStorageError:
+            # Off the event loop: the lookup takes the database lock, which a slow write in
+            # a worker thread can hold for seconds.
+            credential = await asyncio.to_thread(self._database.machine_credential, token)
+        except (MemoryStorageError, sqlite3.Error):
             return None
         if credential is None:
             return None
@@ -82,7 +86,7 @@ class MachineTokenVerifier:
                 await asyncio.to_thread(
                     self._database.touch_machine_credential, credential.credential_id
                 )
-            except MemoryStorageError:
+            except (MemoryStorageError, sqlite3.Error):
                 pass
         return AccessToken(
             token=token,
@@ -118,6 +122,9 @@ class EnrollmentEndpoint:
                 429,
                 {"retry-after": str(max(1, retry))},
             )
+        # Counted as a failure until it succeeds, so a burst of concurrent attempts cannot
+        # get past the budget while earlier ones are still being checked.
+        self._failures.append(now)
         body = await request.body()
         code: object = None
         if len(body) <= MAX_ENROLLMENT_BODY_BYTES:
@@ -134,8 +141,9 @@ class EnrollmentEndpoint:
             except MemoryStorageError:
                 return _json({"error": "The server could not complete enrollment"}, 503)
         if issued is None:
-            self._failures.append(now)
             return _json({"error": "That enrollment code is not valid"}, 400)
+        with contextlib.suppress(ValueError):  # already aged out of the window
+            self._failures.remove(now)
         return _json(
             {"token": issued.token, "machine": issued.machine, "provider": issued.provider},
             200,

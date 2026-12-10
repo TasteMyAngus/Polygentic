@@ -379,15 +379,21 @@ exchanged on the other machine for its token with `POST /enroll` and a JSON body
 `{"code": "..."}`. A newer code for the same machine and provider ends the older unused one.
 `rotate` keeps the current token working until the new code is used. Ten failed redemptions
 within ten minutes close enrollment for the rest of that window. `revoke` stops all of the
-machine's tokens and unused codes and cancels open requests sent by or to its sessions; the
-sessions and their records stay, and the name cannot be added again. The hub itself is the
+machine's tokens and unused codes, cancels open requests sent by or to its sessions and
+pending invitations to or from them, and stops anyone inviting or sending requests to those
+sessions again; the sessions and their records stay, and the name cannot be added again. Every
+request is checked, so a client that is already connected is refused at its next call; an
+event stream it already holds stays open until it closes but carries no new calls. The hub itself is the
 machine `local`, and sessions from before machines existed belong to it.
 
 Every session belongs to the machine whose credential registered it, and every tool that
 takes a `session_id` checks the provider and the machine. `whoami` returns both. Sessions on
 different machines work together through shared spaces and requests, exactly as sessions of
 different providers do. Provider spaces and session spaces stay readable by every
-authenticated caller, remote machines included, as they are for every provider today.
+authenticated caller, remote machines included, as they are for every provider today. A
+provider space is shared by that provider's sessions on every machine, so only the hub's own
+sessions can write to it or supersede records in it; other machines write to their session
+spaces and to shared spaces.
 
 Client setup on the other machine (`context-setup join`) is not built yet; the
 [cross-machine design](https://claude.ai/artifact/HFxX331euHwnCGoZPU7mXm) plans it with the

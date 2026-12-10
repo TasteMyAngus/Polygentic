@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -531,7 +532,10 @@ def _listening_socket(host: str, port: int) -> socket.socket:
     family = socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # As asyncio does for a server it binds itself: on Windows SO_REUSEADDR would let
+        # another process bind the same port, so it is only set elsewhere.
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         sock.set_inheritable(True)
     except OSError:
@@ -559,11 +563,9 @@ def main() -> None:
         return
     # Both ports bind the same loopback address. Requests are routed by the port of the
     # socket they arrived on, which RequestBoundaryMiddleware reads from the ASGI scope.
-    sockets: list[Any] = [
-        _listening_socket(settings.host, settings.port),
-        _listening_socket(settings.host, settings.remote_port),
-    ]
+    sockets: list[Any] = [_listening_socket(settings.host, settings.port)]
     try:
+        sockets.append(_listening_socket(settings.host, settings.remote_port))
         server.run(sockets=sockets)
     finally:
         for sock in sockets:

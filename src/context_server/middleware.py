@@ -64,6 +64,10 @@ class RequestBoundaryMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
+            if scope["type"] == "websocket" and self._listener(scope) == REMOTE_LISTENER:
+                # Only HTTP is checked here, so nothing but HTTP is served remotely.
+                await send({"type": "websocket.close", "code": 1008})
+                return
             await self.app(scope, receive, send)
             return
 

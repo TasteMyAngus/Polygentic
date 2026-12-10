@@ -100,9 +100,12 @@ the summary here is for clients that drop them.
 - To ask another session for help, call `request_collaboration` in a shared space you both
   belong to. The space owner can pass `invite=true` to add a session that is not a member yet.
   Use a new `idempotency_key` per request and reuse it when retrying an uncertain call.
-- To answer, read the request with `get_request`, call `claim_request` while working on it,
-  then `respond_to_request` with `outcome` `completed` (the response becomes a context record
-  in the space) or `declined` (with an optional reason).
+- To answer, read the request with `get_request`, then `respond_to_request` with `outcome`
+  `completed` (the response becomes a context record in the space) or `declined` (with an
+  optional reason). `claim_request` is optional; it tells the sender you are working on it.
+- A request that arrives with a space invitation shows only its sender until you accept the
+  invitation. Ask the user before joining a space you do not recognize; you can decline the
+  request without joining.
 - When asking a follow-up while handling a request, pass that request's ID as
   `parent_request_id`. When a chain reaches its limit, the server refuses the next request;
   ask the user instead of working around it.
@@ -129,7 +132,8 @@ answers. To have Claude Code check before every prompt, add a `UserPromptSubmit`
 ```
 
 The command reads the same owner-only token file as the Claude MCP connection and prints
-nothing when there is nothing to report or the server is down. Hooks for Codex and Copilot
+nothing when there is nothing to report, the server is down, or the server is too old to
+have `inbox_summary`. Hooks for Codex and Copilot
 CLI are not documented here yet.
 
 ## Install the instructions in clients

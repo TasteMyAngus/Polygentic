@@ -657,7 +657,8 @@ async def test_mcp_collaboration_request_round_trip_and_instructions(
             {
                 "session_id": helper["session_id"],
                 "label": "Helper",
-                "open_requests": 1,
+                "open_requests": 0,
+                "invited_requests": 1,
                 "answered_requests": 0,
             }
         ]
@@ -667,6 +668,16 @@ async def test_mcp_collaboration_request_round_trip_and_instructions(
             )
         )
         assert setup["pending_invitations"][0]["invitation_id"] == request["invitation_id"]
+        assert setup["requests"]["invited_request_count"] == 1
+        assert setup["requests"]["open_requests"] == []
+        hidden = structured_data(
+            await claude.call_tool(
+                "get_request",
+                {"session_id": helper["session_id"], "request_id": request["request_id"]},
+            )
+        )
+        assert hidden["title"] is None
+        assert hidden["content_available"] is False
         await claude.call_tool(
             "accept_invitation",
             {"session_id": helper["session_id"], "invitation_id": request["invitation_id"]},

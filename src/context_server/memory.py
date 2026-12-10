@@ -205,10 +205,10 @@ class CollabRequestResult(BaseModel):
     to_session_id: str
     to_provider: str
     kind: RequestKind
-    title: str
+    title: str | None
     body: str | None
     record_ids: list[str] | None
-    body_available: bool
+    content_available: bool
     wake: WakePolicy
     status: RequestStatus
     chain_id: str
@@ -227,6 +227,7 @@ class CollabRequestResult(BaseModel):
 class RequestDigest(BaseModel):
     open_requests: list[CollabRequestResult]
     open_request_count: int
+    invited_request_count: int
     answered_requests: list[CollabRequestResult]
     answered_request_count: int
 
@@ -235,6 +236,7 @@ class InboxSummaryEntry(BaseModel):
     session_id: str
     label: str
     open_requests: int
+    invited_requests: int
     answered_requests: int
 
 
@@ -732,14 +734,17 @@ class MemoryService:
         )
 
     async def _request_digest(self, provider: str, session_id: str) -> RequestDigest:
-        inbox, inbox_total, answered, answered_total = await asyncio.to_thread(
+        digest = await asyncio.to_thread(
             self._database.request_digest, provider, session_id, REQUEST_DIGEST_LIMIT
         )
         return RequestDigest(
-            open_requests=[_request_result(request) for request in inbox],
-            open_request_count=inbox_total,
-            answered_requests=[_request_result(request) for request in answered],
-            answered_request_count=answered_total,
+            open_requests=[_request_result(request) for request in digest.open_requests],
+            open_request_count=digest.open_request_count,
+            invited_request_count=digest.invited_request_count,
+            answered_requests=[
+                _request_result(request) for request in digest.answered_requests
+            ],
+            answered_request_count=digest.answered_request_count,
         )
 
     async def request_collaboration(
@@ -899,7 +904,12 @@ class MemoryService:
             }
         )
         replay = await asyncio.to_thread(
-            self._database.prepare_response, provider, session_id, request_id, response_hash
+            self._database.prepare_response,
+            provider,
+            session_id,
+            request_id,
+            outcome,
+            response_hash,
         )
         if replay is not None:
             return _request_result(replay)
@@ -947,6 +957,7 @@ class MemoryService:
                 session_id=count.session_id,
                 label=count.label,
                 open_requests=count.open_requests,
+                invited_requests=count.invited_requests,
                 answered_requests=count.answered_requests,
             )
             for count in counts
@@ -1031,7 +1042,7 @@ def _request_result(request: CollabRequestInfo) -> CollabRequestResult:
         title=request.title,
         body=request.body,
         record_ids=list(request.record_ids) if request.record_ids is not None else None,
-        body_available=request.body is not None,
+        content_available=request.content_available,
         wake=request.wake,  # type: ignore[arg-type]
         status=request.status,  # type: ignore[arg-type]
         chain_id=request.chain_id,
@@ -1057,12 +1068,20 @@ def _collaboration_next_steps(
     if invitations:
         steps.append(
             f"Call accept_invitation for the {len(invitations)} pending invitation(s) "
-            "you want to join; a request's body stays hidden until you are a member."
+            "you want to join; a request's title and body stay hidden until you are a "
+            "member. Ask your user before joining a space you do not recognize."
+        )
+    if requests.invited_request_count:
+        steps.append(
+            f"{requests.invited_request_count} request(s) wait behind invitations you have "
+            "not accepted. list_requests shows who sent them; respond_to_request with "
+            "outcome declined turns one down without joining."
         )
     if requests.open_request_count:
         steps.append(
             f"You have {requests.open_request_count} open request(s). Call get_request to "
-            "read one, claim_request before working on it, then respond_to_request."
+            "read one, then respond_to_request. claim_request is optional; it tells the "
+            "sender you are working on it."
         )
     if requests.answered_request_count:
         steps.append(

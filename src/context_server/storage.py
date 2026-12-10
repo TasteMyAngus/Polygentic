@@ -21,7 +21,7 @@ import sqlite_vec  # type: ignore[import-untyped]
 from context_server import platform_support
 from context_server.embeddings import EMBEDDING_DIMENSIONS
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _MAX_TOP_K = 50
 MAX_REQUEST_HOPS = 3
 MAX_OPEN_REQUESTS_PER_TARGET = 50
@@ -598,13 +598,19 @@ class MemoryDatabase:
             self._migrate_v1_to_v2()
             self._migrate_v2_to_v3()
             self._migrate_v3_to_v4()
+            self._migrate_v4_to_v5()
             return
         if current_version == 2:
             self._migrate_v2_to_v3()
             self._migrate_v3_to_v4()
+            self._migrate_v4_to_v5()
             return
         if current_version == 3:
             self._migrate_v3_to_v4()
+            self._migrate_v4_to_v5()
+            return
+        if current_version == 4:
+            self._migrate_v4_to_v5()
             return
         self._connection.executescript(
             """
@@ -713,6 +719,7 @@ class MemoryDatabase:
         self._migrate_v1_to_v2()
         self._migrate_v2_to_v3()
         self._migrate_v3_to_v4()
+        self._migrate_v4_to_v5()
 
     def _migrate_v1_to_v2(self) -> None:
         self._connection.executescript(
@@ -895,6 +902,133 @@ class MemoryDatabase:
                 PRIMARY KEY(provider, session_id, idempotency_key)
             );
             PRAGMA user_version = 4;
+            COMMIT;
+            """
+        )
+
+    def _migrate_v4_to_v5(self) -> None:
+        # The activity log is written by triggers on the tables that already record each
+        # change, so a row lands in the same transaction as its change and no write path
+        # can forget it. Rows name what changed by id; the operator view joins titles in
+        # when it serves them, so the log itself never holds request bodies or record text.
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                actor_kind TEXT NOT NULL CHECK (actor_kind IN ('session', 'system', 'operator')),
+                actor_session_id TEXT,
+                verb TEXT NOT NULL,
+                space_id TEXT,
+                subject_session_id TEXT,
+                request_id TEXT,
+                document_id TEXT,
+                detail_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX activity_by_time ON activity(created_at);
+            CREATE INDEX activity_by_actor_verb ON activity(actor_session_id, verb, created_at);
+
+            INSERT INTO activity(
+                created_at, actor_kind, actor_session_id, verb, space_id,
+                subject_session_id, request_id, document_id, detail_json
+            )
+            SELECT created_at, actor_kind, actor_session_id, verb, space_id,
+                   subject_session_id, request_id, document_id, detail_json
+            FROM (
+                SELECT created_at, 0 AS source, rowid AS source_id, 'session' AS actor_kind,
+                       id AS actor_session_id, 'session_registered' AS verb,
+                       NULL AS space_id, NULL AS subject_session_id, NULL AS request_id,
+                       NULL AS document_id, '{}' AS detail_json
+                FROM sessions
+                UNION ALL
+                SELECT created_at, 1, id, 'session', actor_session_id, 'space_' || event,
+                       space_id, subject_session_id, NULL, NULL, '{}'
+                FROM space_membership_events
+                UNION ALL
+                SELECT r.created_at, 2, r.rowid, 'session', r.author_session_id,
+                       CASE r.record_type WHEN 'checkpoint' THEN 'checkpoint_put'
+                           ELSE 'record_put' END,
+                       d.space_id, NULL, NULL, r.document_id,
+                       json_object('revision', r.revision, 'record_type', r.record_type)
+                FROM document_revisions AS r JOIN documents AS d ON d.id = r.document_id
+                UNION ALL
+                SELECT created_at, 3, id, 'session', actor_session_id, 'record_' || new_status,
+                       (SELECT space_id FROM documents WHERE id = document_id), NULL, NULL,
+                       document_id, '{}'
+                FROM document_status_events
+                UNION ALL
+                SELECT e.created_at, 4, e.id,
+                       CASE WHEN e.actor_session_id IS NULL THEN 'system' ELSE 'session' END,
+                       e.actor_session_id, 'request_' || e.event, q.space_id, q.to_session_id,
+                       e.request_id, NULL, '{}'
+                FROM collab_request_events AS e JOIN collab_requests AS q ON q.id = e.request_id
+            )
+            ORDER BY created_at, source, source_id;
+
+            CREATE TRIGGER activity_session_registered AFTER INSERT ON sessions
+            BEGIN
+                INSERT INTO activity(created_at, actor_kind, actor_session_id, verb)
+                VALUES (NEW.created_at, 'session', NEW.id, 'session_registered');
+            END;
+            CREATE TRIGGER activity_session_resumed AFTER UPDATE OF last_seen_at ON sessions
+            WHEN NEW.last_seen_at <> OLD.last_seen_at
+            BEGIN
+                INSERT INTO activity(created_at, actor_kind, actor_session_id, verb)
+                VALUES (NEW.last_seen_at, 'session', NEW.id, 'session_resumed');
+            END;
+            CREATE TRIGGER activity_space_event AFTER INSERT ON space_membership_events
+            BEGIN
+                INSERT INTO activity(
+                    created_at, actor_kind, actor_session_id, verb, space_id, subject_session_id
+                )
+                VALUES (
+                    NEW.created_at, 'session', NEW.actor_session_id, 'space_' || NEW.event,
+                    NEW.space_id, NEW.subject_session_id
+                );
+            END;
+            CREATE TRIGGER activity_record_revision AFTER INSERT ON document_revisions
+            BEGIN
+                INSERT INTO activity(
+                    created_at, actor_kind, actor_session_id, verb, space_id, document_id,
+                    detail_json
+                )
+                VALUES (
+                    NEW.created_at, 'session', NEW.author_session_id,
+                    CASE NEW.record_type WHEN 'checkpoint' THEN 'checkpoint_put'
+                        ELSE 'record_put' END,
+                    (SELECT space_id FROM documents WHERE id = NEW.document_id),
+                    NEW.document_id,
+                    json_object('revision', NEW.revision, 'record_type', NEW.record_type)
+                );
+            END;
+            CREATE TRIGGER activity_record_status AFTER INSERT ON document_status_events
+            BEGIN
+                INSERT INTO activity(
+                    created_at, actor_kind, actor_session_id, verb, space_id, document_id
+                )
+                VALUES (
+                    NEW.created_at, 'session', NEW.actor_session_id, 'record_' || NEW.new_status,
+                    (SELECT space_id FROM documents WHERE id = NEW.document_id),
+                    NEW.document_id
+                );
+            END;
+            CREATE TRIGGER activity_request_event AFTER INSERT ON collab_request_events
+            BEGIN
+                INSERT INTO activity(
+                    created_at, actor_kind, actor_session_id, verb, space_id,
+                    subject_session_id, request_id
+                )
+                VALUES (
+                    NEW.created_at,
+                    CASE WHEN NEW.actor_session_id IS NULL THEN 'system' ELSE 'session' END,
+                    NEW.actor_session_id, 'request_' || NEW.event,
+                    (SELECT space_id FROM collab_requests WHERE id = NEW.request_id),
+                    (SELECT to_session_id FROM collab_requests WHERE id = NEW.request_id),
+                    NEW.request_id
+                );
+            END;
+            PRAGMA user_version = 5;
             COMMIT;
             """
         )
@@ -3137,3 +3271,297 @@ class MemoryDatabase:
             if row["superseded_by"]
             else (),
         )
+
+    # ---- Operator view -------------------------------------------------------------
+    # Read paths for the control center. The operator is a separate principal that sees
+    # every session and space, so none of these take a provider; the UI routes that call
+    # them check the operator's own credential instead. Nothing here changes request state.
+
+    _ACTIVITY_SELECT = """
+        SELECT a.id, a.created_at, a.actor_kind, a.actor_session_id, a.verb, a.space_id,
+               a.subject_session_id, a.request_id, a.document_id,
+               actor.provider AS actor_provider, actor.label AS actor_label,
+               subject.provider AS subject_provider, subject.label AS subject_label,
+               sp.name AS space_name, sp.space_type AS space_type,
+               q.kind AS request_kind, q.title AS request_title,
+               q.from_session_id AS request_from, q.to_session_id AS request_to,
+               q.expires_at AS request_expires_at,
+               rev.title AS record_title, rev.record_type AS record_type,
+               json_extract(a.detail_json, '$.revision') AS record_revision
+        FROM activity AS a
+        LEFT JOIN sessions AS actor ON actor.id = a.actor_session_id
+        LEFT JOIN sessions AS subject ON subject.id = a.subject_session_id
+        LEFT JOIN spaces AS sp ON sp.id = a.space_id
+        LEFT JOIN collab_requests AS q ON q.id = a.request_id
+        LEFT JOIN document_revisions AS rev
+            ON rev.document_id = a.document_id
+            AND rev.revision = json_extract(a.detail_json, '$.revision')
+    """
+    _READ_VERBS = frozenset({"context_read", "context_searched", "context_assembled"})
+    READ_COALESCE_SECONDS = 10
+
+    @staticmethod
+    def _activity_row(row: sqlite3.Row) -> dict[str, object]:
+        def session(prefix: str, session_id: object) -> dict[str, object] | None:
+            if session_id is None:
+                return None
+            return {
+                "id": session_id,
+                "provider": row[f"{prefix}_provider"],
+                "label": row[f"{prefix}_label"],
+            }
+
+        request = None
+        if row["request_id"] is not None:
+            request = {
+                "id": row["request_id"],
+                "kind": row["request_kind"],
+                "title": row["request_title"],
+                "from": row["request_from"],
+                "to": row["request_to"],
+                "expires_at": row["request_expires_at"],
+            }
+        record = None
+        if row["document_id"] is not None:
+            record = {
+                "id": row["document_id"],
+                "title": row["record_title"],
+                "record_type": row["record_type"],
+                "revision": row["record_revision"],
+            }
+        space = None
+        if row["space_id"] is not None:
+            space = {"id": row["space_id"], "name": row["space_name"], "type": row["space_type"]}
+        return {
+            "id": int(row["id"]),
+            "at": row["created_at"],
+            "actor_kind": row["actor_kind"],
+            "actor": session("actor", row["actor_session_id"]),
+            "verb": row["verb"],
+            "space": space,
+            "subject": session("subject", row["subject_session_id"]),
+            "request": request,
+            "record": record,
+        }
+
+    def latest_activity_id(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            row = self._connection.execute("SELECT COALESCE(MAX(id), 0) FROM activity").fetchone()
+        return int(row[0])
+
+    def activity_after(self, after_id: int, limit: int) -> list[dict[str, object]]:
+        """Activity rows newer than after_id, oldest first."""
+        with self._lock:
+            self._ensure_open()
+            rows = self._connection.execute(
+                self._ACTIVITY_SELECT + " WHERE a.id > ? ORDER BY a.id LIMIT ?",
+                (after_id, limit),
+            ).fetchall()
+        return [self._activity_row(row) for row in rows]
+
+    def activity_before(self, before_id: int, limit: int) -> list[dict[str, object]]:
+        """The newest activity rows older than before_id, returned oldest first."""
+        with self._lock:
+            self._ensure_open()
+            rows = self._connection.execute(
+                self._ACTIVITY_SELECT + " WHERE a.id < ? ORDER BY a.id DESC LIMIT ?",
+                (before_id, limit),
+            ).fetchall()
+        return [self._activity_row(row) for row in reversed(rows)]
+
+    def log_read(
+        self, provider: str, session_id: str, verb: str, space_id: str | None = None
+    ) -> bool:
+        """Note that a session read context; at most one row per session and verb a window."""
+        if verb not in self._READ_VERBS:
+            raise ValueError(f"Unknown read verb: {verb}")
+        now = datetime.now(UTC)
+        window_start = (now - timedelta(seconds=self.READ_COALESCE_SECONDS)).isoformat(
+            timespec="microseconds"
+        )
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            if space_id is not None and (
+                connection.execute(
+                    "SELECT 1 FROM space_memberships WHERE space_id = ? AND session_id = ?",
+                    (space_id, session_id),
+                ).fetchone()
+                is None
+            ):
+                # The caller named a space it cannot read (search drops those silently), so
+                # the log must not claim the session looked inside it.
+                space_id = None
+            recent = connection.execute(
+                "SELECT 1 FROM activity WHERE actor_session_id = ? AND verb = ? "
+                "AND created_at > ? LIMIT 1",
+                (session_id, verb, window_start),
+            ).fetchone()
+            if recent is not None:
+                return False
+            connection.execute(
+                "INSERT INTO activity(created_at, actor_kind, actor_session_id, verb, space_id) "
+                "VALUES (?, 'session', ?, ?, ?)",
+                (now.isoformat(timespec="microseconds"), session_id, verb, space_id),
+            )
+        return True
+
+    def prune_activity(self, retain_days: int = 30) -> int:
+        cutoff = (datetime.now(UTC) - timedelta(days=retain_days)).isoformat(
+            timespec="microseconds"
+        )
+        with self._transaction() as connection:
+            cursor = connection.execute("DELETE FROM activity WHERE created_at < ?", (cutoff,))
+        return int(cursor.rowcount)
+
+    def operator_world(self, closed_request_limit: int = 50) -> dict[str, object]:
+        """A consistent snapshot of sessions, shared spaces and requests for the operator."""
+        with self._lock:
+            self._ensure_open()
+            connection = self._connection
+            now = self._now()
+            as_of = int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM activity").fetchone()[0])
+            sessions = [
+                {
+                    "id": row["id"],
+                    "provider": row["provider"],
+                    "label": row["label"],
+                    "created_at": row["created_at"],
+                    "last_seen_at": row["last_seen_at"],
+                }
+                for row in connection.execute(
+                    "SELECT id, provider, label, created_at, last_seen_at FROM sessions "
+                    "ORDER BY created_at, id"
+                )
+            ]
+            spaces: list[dict[str, object]] = []
+            for row in connection.execute(
+                "SELECT id, name, space_type, owner_session_id, created_at, archived_at "
+                "FROM spaces WHERE space_type IN ('project', 'shared') ORDER BY created_at, id"
+            ).fetchall():
+                space_id = row["id"]
+                members = [
+                    str(member["session_id"])
+                    for member in connection.execute(
+                        "SELECT session_id FROM space_memberships WHERE space_id = ? "
+                        "ORDER BY created_at, session_id",
+                        (space_id,),
+                    )
+                ]
+                record_count = int(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM documents AS d
+                        JOIN document_revisions AS r
+                            ON r.document_id = d.id AND r.revision = d.current_revision
+                        WHERE d.space_id = ? AND d.status = 'active'
+                            AND r.record_type <> 'checkpoint'
+                        """,
+                        (space_id,),
+                    ).fetchone()[0]
+                )
+                recent = [
+                    {
+                        "id": record["document_id"],
+                        "title": record["title"],
+                        "record_type": record["record_type"],
+                        "author_session_id": record["author_session_id"],
+                        "created_at": record["created_at"],
+                    }
+                    for record in connection.execute(
+                        """
+                        SELECT r.document_id, r.title, r.record_type, r.author_session_id,
+                               r.created_at
+                        FROM documents AS d
+                        JOIN document_revisions AS r
+                            ON r.document_id = d.id AND r.revision = d.current_revision
+                        WHERE d.space_id = ? AND d.status = 'active'
+                            AND r.record_type <> 'checkpoint'
+                        ORDER BY r.created_at DESC LIMIT 6
+                        """,
+                        (space_id,),
+                    )
+                ]
+                # Checkpoints live in each session's private space, so a room shows the
+                # latest checkpoint written by any of its current members.
+                checkpoint_row = connection.execute(
+                    """
+                    SELECT r.title, r.author_session_id, r.created_at
+                    FROM document_revisions AS r
+                    JOIN space_memberships AS m
+                        ON m.session_id = r.author_session_id AND m.space_id = ?
+                    WHERE r.record_type = 'checkpoint'
+                    ORDER BY r.created_at DESC LIMIT 1
+                    """,
+                    (space_id,),
+                ).fetchone()
+                spaces.append(
+                    {
+                        "id": space_id,
+                        "name": row["name"],
+                        "type": row["space_type"],
+                        "owner_session_id": row["owner_session_id"],
+                        "created_at": row["created_at"],
+                        "archived_at": row["archived_at"],
+                        "members": members,
+                        "record_count": record_count,
+                        "recent_records": recent,
+                        "checkpoint": None
+                        if checkpoint_row is None
+                        else {
+                            "title": checkpoint_row["title"],
+                            "author_session_id": checkpoint_row["author_session_id"],
+                            "created_at": checkpoint_row["created_at"],
+                        },
+                    }
+                )
+            request_rows = connection.execute(
+                self._REQUESTS_VIEW
+                + " WHERE q.effective_status IN ('pending', 'claimed')"
+                + " UNION ALL SELECT * FROM ("
+                + self._REQUESTS_VIEW
+                + " WHERE q.effective_status NOT IN ('pending', 'claimed')"
+                + " ORDER BY q.updated_at DESC LIMIT ?)",
+                (now, now, now, now, closed_request_limit),
+            ).fetchall()
+            requests = [self._operator_request_summary(row) for row in request_rows]
+        return {"as_of": as_of, "sessions": sessions, "spaces": spaces, "requests": requests}
+
+    @staticmethod
+    def _operator_request_summary(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "id": row["id"],
+            "space_id": row["space_id"],
+            "from": row["from_session_id"],
+            "to": row["to_session_id"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "status": row["effective_status"],
+            "seen": row["seen_at"] is not None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def operator_request(self, request_id: str) -> dict[str, object] | None:
+        """One request in full for the operator. Unlike get_request, it does not mark it seen."""
+        with self._lock:
+            self._ensure_open()
+            now = self._now()
+            row = self._connection.execute(
+                self._REQUESTS_VIEW + " WHERE q.id = ?", (now, now, request_id)
+            ).fetchone()
+        if row is None:
+            return None
+        detail = self._operator_request_summary(row)
+        detail.update(
+            {
+                "body": row["body"],
+                "record_ids": json.loads(row["record_ids_json"]),
+                "response_note": row["response_note"],
+                "result_document_id": row["result_document_id"],
+                "parent_request_id": row["parent_request_id"],
+                "hop": int(row["hop"]),
+            }
+        )
+        return detail

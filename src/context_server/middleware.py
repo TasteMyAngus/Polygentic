@@ -10,6 +10,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 MAX_REQUEST_BODY_BYTES = 1024 * 1024
 MAX_REQUESTS_PER_MINUTE = 600
 RATE_LIMIT_WINDOW_SECONDS = 60.0
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class RequestBoundaryMiddleware:
@@ -67,7 +68,14 @@ class RequestBoundaryMiddleware:
             except (UnicodeDecodeError, ValueError):
                 await self._forbidden(send)
                 return
-            if (
+            # The control center page posts to its own origin. Allow exactly that, and only
+            # for /ui on a loopback host; every other route keeps the configured allowlist.
+            control_center_same_origin = (
+                scope.get("path", "").startswith("/ui/")
+                and hostname.lower().rstrip(".") in _LOOPBACK_HOSTNAMES
+                and origin == f"http://{host.lower()}"
+            )
+            if not control_center_same_origin and (
                 parsed_origin.scheme not in {"http", "https"}
                 or not parsed_origin.netloc
                 or parsed_origin.path

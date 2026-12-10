@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
+import sqlite3
+import time
 from typing import Literal
 from uuid import uuid4
 
@@ -16,6 +19,8 @@ from context_server.storage import (
     ChunkInput,
     CollabRequestInfo,
     MemoryDatabase,
+    MemoryNotFoundError,
+    MemoryStorageError,
     RecordSnapshot,
     ResponseRecordInput,
     SearchCandidate,
@@ -25,6 +30,8 @@ from context_server.storage import (
     SupersessionReceipt,
     WriteReceipt,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 type RecordType = Literal[
     "note",
@@ -269,6 +276,9 @@ class MemoryService:
         self._database = database
         self._embedder = embedder
         self._embedding_model = embedding_model
+        # When each session last added a read row, per verb. The database coalesces too;
+        # this check keeps most reads from opening a write transaction at all.
+        self._last_read_logged: dict[tuple[str, str], float] = {}
 
     async def register_session(
         self, provider: str, label: str, idempotency_key: str
@@ -495,6 +505,28 @@ class MemoryService:
             embedding_model=self._embedding_model,
         )
         return _write_result(receipt, resolved_space_id)
+
+    async def note_read(
+        self, provider: str, session_id: str, verb: str, space_id: str | None = None
+    ) -> None:
+        """Add a coalesced read row to the activity log; never fails the read it follows."""
+        key = (session_id, verb)
+        now = time.monotonic()
+        window = self._database.READ_COALESCE_SECONDS
+        last = self._last_read_logged.get(key)
+        if last is not None and now - last < window:
+            return
+        if len(self._last_read_logged) > 4096:
+            self._last_read_logged = {
+                k: t for k, t in self._last_read_logged.items() if now - t < window
+            }
+        try:
+            if await asyncio.to_thread(
+                self._database.log_read, provider, session_id, verb, space_id
+            ):
+                self._last_read_logged[key] = now
+        except (MemoryStorageError, MemoryNotFoundError, sqlite3.Error):
+            _LOGGER.warning("Could not log a %s activity row", verb, exc_info=True)
 
     async def get_context(
         self,

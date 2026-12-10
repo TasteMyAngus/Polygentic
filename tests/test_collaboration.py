@@ -786,7 +786,7 @@ async def test_reading_requests_never_writes(workspace: Workspace) -> None:
     assert connection.execute("SELECT COUNT(*) FROM collab_request_events").fetchone()[0] == 1
 
 
-def test_populated_schema_v3_migrates_to_v4(tmp_path: Path) -> None:
+def test_populated_schema_v3_migrates_to_current(tmp_path: Path) -> None:
     data_dir = tmp_path / "v3-memory"
     initial = MemoryDatabase(data_dir)
     session = initial.register_session("codex", "Legacy", "legacy-registration")
@@ -796,6 +796,11 @@ def test_populated_schema_v3_migrates_to_v4(tmp_path: Path) -> None:
     initial.close()
 
     connection = sqlite3.connect(data_dir / "context.sqlite3")
+    for (trigger,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'activity_%'"
+    ).fetchall():
+        connection.execute(f"DROP TRIGGER {trigger}")
+    connection.execute("DROP TABLE activity")
     for table in ("collab_request_creations", "collab_request_events", "collab_requests"):
         connection.execute(f"DROP TABLE {table}")
     connection.execute("PRAGMA user_version = 3")
@@ -804,7 +809,7 @@ def test_populated_schema_v3_migrates_to_v4(tmp_path: Path) -> None:
 
     migrated = MemoryDatabase(data_dir)
     try:
-        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 5
         indexes = {
             row["name"]
             for row in migrated._connection.execute(

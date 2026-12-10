@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polygentic control center</title>
+<link rel="stylesheet" href="/ui/static/ui.css">
+</head>
+<body class="login">
+<main class="signin">
+  <h1>Polygentic control center</h1>
+  <p>Sign in with the operator token. Create it once with <code>context-operator-token</code>; it is saved in <code>~/.config/polygentic/operator-token</code>. Agent tokens do not work here.</p>
+  <form id="signin">
+    <label for="token">Operator token</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" required>
+    <button class="btn gold" type="submit">Sign in</button>
+    <p class="error" id="error" role="alert"></p>
+  </form>
+</main>
+<script src="/ui/static/login.js"></script>
+</body>
+</html>

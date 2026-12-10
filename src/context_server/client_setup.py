@@ -27,6 +27,7 @@ from context_server.config import (
     ConfigurationError,
     ProviderCredential,
     load_credentials,
+    load_operator_digest,
 )
 
 _SERVER_LABEL = "com.polygentic.context-server"
@@ -115,12 +116,21 @@ def _credential_entries(path: Path) -> tuple[ProviderCredential, ...]:
     return load_credentials(path)
 
 
+def _operator_entry(path: Path) -> dict[str, str] | None:
+    # Rewriting the credential file for one provider must keep the operator credential.
+    if not path.exists():
+        return None
+    digest = load_operator_digest(path)
+    return None if digest is None else {"token_sha256": digest}
+
+
 def _prepare_client_token(config_dir: Path, provider: str, *, rotate: bool) -> str:
     credentials_path = config_dir / "credentials.json"
     token_path = config_dir / f"client-token-{provider}"
     if credentials_path.is_symlink() or token_path.is_symlink():
         raise ClientSetupError("Credential and client-token files must not be symbolic links")
     entries = _credential_entries(credentials_path)
+    operator_entry = _operator_entry(credentials_path)
     existing_digest = next(
         (entry.token_sha256 for entry in entries if entry.provider == provider), None
     )
@@ -153,7 +163,9 @@ def _prepare_client_token(config_dir: Path, provider: str, *, rotate: bool) -> s
         if entry.provider != provider
     ]
     updated_entries.append({"provider": provider, "token_sha256": digest})
-    credential_document = {"version": 1, "credentials": updated_entries}
+    credential_document: dict[str, object] = {"version": 1, "credentials": updated_entries}
+    if operator_entry is not None:
+        credential_document["operator"] = operator_entry
     _atomic_write(
         credentials_path,
         (json.dumps(credential_document, indent=2) + "\n").encode("utf-8"),
@@ -654,3 +666,80 @@ def setup_main() -> None:
     except (ClientSetupError, ConfigurationError, OSError) as exc:
         parser.exit(1, f"error: {exc}\n")
     print(f"{args.client.capitalize()} is connected to Polygentic on loopback.")
+
+
+def prepare_operator_token(config_dir: Path, *, rotate: bool) -> tuple[Path, bool]:
+    """Make sure the control center has an operator token; return its file and whether it is new.
+
+    The operator token is separate from every provider token. Only its SHA-256 digest goes
+    into the server's credential file, beside the provider entries, which are kept as they are.
+    """
+    credentials_path = config_dir / "credentials.json"
+    token_path = config_dir / "operator-token"
+    if credentials_path.is_symlink() or token_path.is_symlink():
+        raise ClientSetupError("Credential and operator-token files must not be symbolic links")
+    if not credentials_path.exists():
+        raise ClientSetupError(
+            "No server credential file yet; connect an agent client with context-setup first"
+        )
+    _ensure_private_directory(config_dir)
+    _check_private_file(credentials_path, max_bytes=64 * 1024)
+    providers = load_credentials(credentials_path)
+    existing_digest = load_operator_digest(credentials_path)
+    if token_path.exists() and existing_digest is not None and not rotate:
+        token = _read_client_token(token_path)
+        if hmac.compare_digest(
+            hashlib.sha256(token.encode("ascii")).hexdigest(), existing_digest
+        ):
+            return token_path, False
+        raise ClientSetupError(
+            "The saved operator token does not match the server credential; "
+            "rerun with --rotate to replace it"
+        )
+    if existing_digest is not None and not rotate:
+        raise ClientSetupError(
+            "An operator credential already exists without its private token file; "
+            "rerun with --rotate to replace it"
+        )
+    token = secrets.token_urlsafe(32)
+    document = {
+        "version": 1,
+        "credentials": [
+            {"provider": entry.provider, "token_sha256": entry.token_sha256}
+            for entry in providers
+        ],
+        "operator": {"token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest()},
+    }
+    # Token first: if the credential write then fails, a rerun simply makes a new token,
+    # whereas a digest without its token would need --rotate.
+    _atomic_write(token_path, f"{token}\n".encode("ascii"))
+    _atomic_write(credentials_path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
+    return token_path, True
+
+
+def operator_token_main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Create the operator token that signs you in to the Polygentic control center. "
+            "Agent tokens never open the control center."
+        )
+    )
+    parser.add_argument(
+        "--rotate", action="store_true", help="Replace the operator token, signing out every page."
+    )
+    parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=Path.home() / ".config/polygentic",
+        help="Directory holding credentials.json (default: ~/.config/polygentic).",
+    )
+    args = parser.parse_args()
+    try:
+        token_path, created = prepare_operator_token(args.config_dir.expanduser(), rotate=args.rotate)
+    except (ClientSetupError, ConfigurationError, OSError) as exc:
+        parser.exit(1, f"error: {exc}\n")
+    if created:
+        print(f"Operator token written to {token_path}.")
+        print("Restart the server so it loads the new credential, then sign in at /ui.")
+    else:
+        print(f"The operator token is already set up in {token_path}.")

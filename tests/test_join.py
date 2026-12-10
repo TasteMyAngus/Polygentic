@@ -490,12 +490,11 @@ def test_a_windows_helper_command_runs_through_cmd_from_an_awkward_folder(
     if sys.platform != "win32":
         pytest.skip("runs the command through cmd.exe")
     else:
-        import _winapi
-
-        # A junction gives the real interpreter a folder name full of cmd.exe metacharacters.
+        # A virtual environment, like the one the real helper lives in, in a folder whose
+        # name is full of cmd.exe metacharacters.
         awkward = tmp_path / "R&D (x) ^y;z"
-        _winapi.CreateJunction(sys.base_prefix, str(awkward))
-        interpreter = awkward / "python.exe"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(awkward)], check=True)
+        interpreter = awkward / "Scripts" / "python.exe"
         assert interpreter.is_file()
         (tmp_path / "probe.py").write_text(
             "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8"

@@ -737,13 +737,16 @@ async def test_persistent_store_reopens_with_sessions_and_vectors(tmp_path: Path
         second_database.close()
 
 
-def test_schema_v1_migrates_to_shared_space_schema_v3(tmp_path: Path) -> None:
+def test_schema_v1_migrates_to_collaboration_schema_v4(tmp_path: Path) -> None:
     data_dir = tmp_path / "legacy-memory"
     initial = MemoryDatabase(data_dir)
     initial.register_session("codex", "Legacy session", "legacy-registration")
     initial.close()
 
     connection = sqlite3.connect(data_dir / "context.sqlite3")
+    connection.execute("DROP TABLE collab_request_creations")
+    connection.execute("DROP TABLE collab_request_events")
+    connection.execute("DROP TABLE collab_requests")
     connection.execute("DROP TABLE space_membership_events")
     connection.execute("DROP TABLE space_invitations")
     connection.execute("DROP TABLE space_memberships")
@@ -773,8 +776,11 @@ def test_schema_v1_migrates_to_shared_space_schema_v3(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert version == 3
+        assert version == 4
         assert {
+            "collab_requests",
+            "collab_request_events",
+            "collab_request_creations",
             "supersession_edges",
             "document_status_events",
             "supersession_requests",

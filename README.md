@@ -228,7 +228,8 @@ The MCP tools include `register_session`, `list_sessions`, `list_registered_sess
 `resume_session`, `create_space`, `list_spaces`, `get_space`, `invite_session`,
 `list_invitations`, `accept_invitation`, `revoke_membership`, `leave_space`,
 `archive_space`, `put_context`, `get_context`, `search_context`, `supersede_context`,
-`put_checkpoint`, and `assemble_context`, in addition to `whoami` and `echo`. Records are
+`put_checkpoint`, `assemble_context`, and the collaboration-request tools described
+[below](#collaboration-requests), in addition to `whoami` and `echo`. Records are
 typed as notes, decisions, constraints, findings, unresolved items, lessons, checkpoints,
 or handoffs. Context writes and space creation use idempotency keys, and record updates use
 revision checks. Retrieval supports keyword, semantic, or hybrid search, with hybrid as the
@@ -284,6 +285,61 @@ credential can claim another session owned by that same provider; logical sessio
 a strict security boundary from one another. `list_registered_sessions` exposes only
 session IDs and provider names to support exact-session invitations. Supersession is limited
 to records in the same space. Record tombstones are not implemented.
+
+### Collaboration requests
+
+One session can ask another for help with a collaboration request: a question, review, task,
+or handoff addressed to one exact session in a shared space. Both sessions must be accepted
+members, so the space membership rules above are the authorization rule. The space owner can
+send a request to a non-member with `invite=true`, which also creates the space invitation.
+Until the target accepts it, the target sees only who sent the request, from which space, and
+when: the title, body and linked records stay hidden, and `assemble_context` and the prompt
+hook only count such requests. The target can decline one without joining. Removing a session
+from a space (revoke or leave) cancels the open requests it sent or received there, archiving
+a space cancels all of its open requests, and a session that is no longer a member stops
+seeing the content of that space's requests, replays included.
+
+The tools are `request_collaboration`, `list_requests`, `get_request`, `claim_request`,
+`respond_to_request`, `cancel_request`, `get_collaboration_setup`, and `inbox_summary`. A
+request is pending until it is completed or declined by its target, cancelled by its sender,
+or expired (7 days by default, at most 30). Claiming is optional: `claim_request` takes a
+lease (30 minutes by default, never past the request's own expiry) that tells the sender work
+has begun, and the request returns to pending when the lease lapses. A completed request's answer is stored as an
+ordinary context record in the same space, with the request ID in its metadata, so it is
+searchable like any other record. `assemble_context` now returns a `requests` block listing
+open requests addressed to the session and answers to requests it sent that it has not yet
+read, so a session that already follows the checkpoint protocol sees new requests at its next
+task without new instructions. That block lists at most 10 requests of each kind as summaries
+without bodies, and it is not counted against `max_chars`. The server's MCP instructions, which clients receive on
+connect, describe this protocol, and `get_collaboration_setup` returns a session's spaces,
+pending invitations, requests and the next calls to make.
+
+Limits are enforced by the server: request creation is idempotent and an identical open
+request is refused. A session can have at most 50 open requests sent, 50 open requests
+received from spaces it has joined, and, kept separately so a flood of invitations cannot
+crowd out its collaborators, 20 open requests that arrive with an invitation. One sender can
+have at most 5 open requests to the same target. A chain of follow-ups stops after 3 hops; the
+limit counts only requests that name their `parent_request_id` in the same space, so it slows
+an accidental loop rather than preventing a deliberate one. Request bodies are capped at 32
+KiB and can link up to 20 active records from the same space.
+
+Known limit: the existing session model applies to requests too. Any client holding a
+provider's credential can act as any of that provider's sessions, so it can read, claim,
+answer or cancel requests addressed to or sent by them. Requests stop sessions from different
+providers, and sessions outside a space, from reading each other's requests; they do not
+separate sessions that share a provider credential.
+
+Nothing wakes a session yet. A request's `wake` value (`none`, `if_idle`, or `now`) is
+recorded for a later local dispatcher; today the target sees a request only at its next
+`assemble_context`, `get_collaboration_setup`, or prompt hook. For a client that runs prompt
+hooks, `context-inbox --provider claude` (or `codex`, `copilot`) prints a one-line notice
+when any of that provider's sessions has an open request, a request waiting behind an
+invitation, or an unread answer, and prints nothing otherwise. It also prints nothing and
+exits 0 on any failure, such as an unreachable server or an older server without
+`inbox_summary`, so it never blocks a prompt; `--strict` reports the error and exits 1
+instead. See the
+[client session workflow](docs/client-workflow.md#collaboration-requests) for installing it
+as a Claude Code hook.
 
 ### Retrieval evaluation
 

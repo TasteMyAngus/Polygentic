@@ -44,6 +44,7 @@ context-reindex = "context_server.reindex:reindex_main"
 context-setup = "context_server.client_setup:setup_main"
 context-auth-headers = "context_server.client_setup:auth_headers_main"
 context-copilot-proxy = "context_server.client_setup:copilot_proxy_main"
+context-inbox = "context_server.inbox:inbox_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/context_server"]

@@ -492,15 +492,18 @@ def create_app(
 def main() -> None:
     settings = Settings.from_environment()
     app = create_app(settings)
-    uvicorn.run(
-        app,
-        host=settings.host,
-        port=settings.port,
-        log_level="info",
-        access_log=settings.local_github_oauth is None,
-        # Open control center streams would otherwise hold a shutdown open.
-        timeout_graceful_shutdown=5,
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=settings.host,
+            port=settings.port,
+            log_level="info",
+            access_log=settings.local_github_oauth is None,
+        )
     )
+    # Open control center streams watch this flag and end, so they never hold a shutdown.
+    app.state.control_center_stopping = lambda: server.should_exit
+    server.run()
 
 
 if __name__ == "__main__":

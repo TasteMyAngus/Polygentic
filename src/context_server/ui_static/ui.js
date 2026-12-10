@@ -60,6 +60,14 @@ function baseState() {
   return st;
 }
 function ensureSession(st, who) { if (who && !st.sessions[who.id]) st.sessions[who.id] = {id: who.id, provider: who.provider, label: who.label, created: 0, snapSeen: 0}; }
+// A record_put row is written for every revision; only the first one adds a record.
+const isNewRecord = r => !r.record || r.record.revision == null || r.record.revision === 1;
+// Checkpoints are written to a session's private space, so they show in the room where
+// that session is at the time.
+function firstRoom(st, id) {
+  const first = Object.values(st.spaces).filter(sp => !sp.archived && sp.members.has(id)).sort((a, b) => a.created - b.created)[0];
+  return first ? first.id : null;
+}
 function forward(st, r) {
   ensureSession(st, r.actor); ensureSession(st, r.subject);
   const sp = r.space && st.spaces[r.space.id], subj = r.subject && r.subject.id;
@@ -69,7 +77,7 @@ function forward(st, r) {
     case 'space_accepted': if (sp) { sp.members.add(subj); delete st.invites[sp.id + ' ' + subj]; } break;
     case 'space_revoked': case 'space_left': if (sp) sp.members.delete(subj); break;
     case 'space_archived': if (sp) sp.archived = true; break;
-    case 'record_put': if (sp) sp.records++; break;
+    case 'record_put': if (sp && isNewRecord(r)) sp.records++; break;
     case 'record_superseded': case 'record_deleted': if (sp) sp.records = Math.max(0, sp.records - 1); break;
   }
 }
@@ -82,7 +90,7 @@ function backward(st, r) {
     case 'space_accepted': if (sp) { sp.members.delete(subj); st.invites[sp.id + ' ' + subj] = true; } break;
     case 'space_revoked': case 'space_left': if (sp) sp.members.add(subj); break;
     case 'space_archived': if (sp) sp.archived = false; break;
-    case 'record_put': if (sp) sp.records = Math.max(0, sp.records - 1); break;
+    case 'record_put': if (sp && isNewRecord(r)) sp.records = Math.max(0, sp.records - 1); break;
     case 'record_superseded': case 'record_deleted': if (sp) sp.records++; break;
   }
 }
@@ -124,14 +132,13 @@ function derive(idx) {
     const r = history[i], a = r.actor && r.actor.id;
     if (a) st.lastSeen[a] = time(r);
     if (a && r.space && st.spaces[r.space.id] && st.spaces[r.space.id].members.has(a) && !st.spaces[r.space.id].archived) st.room[a] = r.space.id;
-    if (r.verb === 'checkpoint_put' && r.space) st.checkpoint[r.space.id] = {title: r.record && r.record.title, by: a, at: time(r)};
+    if (r.verb === 'checkpoint_put' && a) { const rm = st.room[a] || firstRoom(st, a); if (rm) st.checkpoint[rm] = {title: r.record && r.record.title, by: a, at: time(r)}; }
   }
   for (const s of Object.values(st.sessions)) {
     st.lastSeen[s.id] = Math.max(st.lastSeen[s.id] || 0, s.snapSeen <= st.now ? s.snapSeen : 0, s.created <= st.now ? s.created : 0);
     const rm = st.room[s.id];
     if (!rm || !st.spaces[rm] || st.spaces[rm].archived || !st.spaces[rm].members.has(s.id)) {
-      const first = Object.values(st.spaces).filter(sp => !sp.archived && sp.members.has(s.id)).sort((a, b) => a.created - b.created)[0];
-      st.room[s.id] = first ? first.id : null;
+      st.room[s.id] = firstRoom(st, s.id);
     }
   }
   for (const sp of Object.values(st.spaces)) if (!st.checkpoint[sp.id] && sp.snapCheckpoint && Date.parse(sp.snapCheckpoint.created_at) <= st.now) st.checkpoint[sp.id] = {title: sp.snapCheckpoint.title, by: sp.snapCheckpoint.author_session_id, at: Date.parse(sp.snapCheckpoint.created_at)};
@@ -219,7 +226,7 @@ function animate(r) {
   if (a && !S.sessions[a]) return;
   switch (r.verb) {
     case 'record_put': if (R) { goTo(a, {x: R.x + 20, y: R.y + 30}, 900, 'book'); FX.push({type: 'flash', room: r.space.id, t0: now() + 600}); } else bubble(a, 'book', 1400); break;
-    case 'checkpoint_put': if (R) { goTo(a, {x: R.x + R.w - 28, y: R.y + R.h - 6}, 1200); FX.push({type: 'flare', room: r.space.id, t0: now() + 700}); } else bubble(a, 'book', 1400); break;
+    case 'checkpoint_put': { const H = S.room[a] && layout.rooms[S.room[a]]; if (H) { goTo(a, {x: H.x + H.w - 28, y: H.y + H.h - 6}, 1200); FX.push({type: 'flare', room: S.room[a], t0: now() + 700}); } else bubble(a, 'book', 1400); break; }
     case 'context_read': case 'context_searched': case 'context_assembled': {
       const home = S.room[a] && layout.rooms[S.room[a]];
       if (home) goTo(a, {x: home.x + 20, y: home.y + 30}, 1300, 'eyes'); else bubble(a, 'eyes', 1400);
@@ -419,8 +426,8 @@ function describe(r) {
     case 'space_revoked': return who + ' removed ' + subj + ' from ' + where;
     case 'space_left': return subj + ' left ' + where;
     case 'space_archived': return who + ' archived ' + where;
-    case 'record_put': return who + ' shelved a ' + ((r.record && r.record.record_type) || 'record') + ' in ' + where + ': ' + rec;
-    case 'checkpoint_put': return who + ' saved a checkpoint in ' + where;
+    case 'record_put': return who + (isNewRecord(r) ? ' shelved a ' : ' revised a ') + ((r.record && r.record.record_type) || 'record') + ' in ' + where + ': ' + rec;
+    case 'checkpoint_put': return who + ' saved a checkpoint' + (rec ? ': ' + rec : '');
     case 'record_superseded': return who + ' superseded ' + rec;
     case 'record_deleted': return who + ' deleted ' + rec;
     case 'request_created': return who + ' asked ' + subj + ' (' + ((r.request && r.request.kind) || 'request') + '): ' + title;

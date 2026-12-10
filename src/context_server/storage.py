@@ -3286,7 +3286,8 @@ class MemoryDatabase:
                q.kind AS request_kind, q.title AS request_title,
                q.from_session_id AS request_from, q.to_session_id AS request_to,
                q.expires_at AS request_expires_at,
-               rev.title AS record_title, rev.record_type AS record_type
+               rev.title AS record_title, rev.record_type AS record_type,
+               json_extract(a.detail_json, '$.revision') AS record_revision
         FROM activity AS a
         LEFT JOIN sessions AS actor ON actor.id = a.actor_session_id
         LEFT JOIN sessions AS subject ON subject.id = a.subject_session_id
@@ -3326,6 +3327,7 @@ class MemoryDatabase:
                 "id": row["document_id"],
                 "title": row["record_title"],
                 "record_type": row["record_type"],
+                "revision": row["record_revision"],
             }
         space = None
         if row["space_id"] is not None:
@@ -3380,6 +3382,16 @@ class MemoryDatabase:
         )
         with self._transaction() as connection:
             self._get_session(connection, provider, session_id)
+            if space_id is not None and (
+                connection.execute(
+                    "SELECT 1 FROM space_memberships WHERE space_id = ? AND session_id = ?",
+                    (space_id, session_id),
+                ).fetchone()
+                is None
+            ):
+                # The caller named a space it cannot read (search drops those silently), so
+                # the log must not claim the session looked inside it.
+                space_id = None
             recent = connection.execute(
                 "SELECT 1 FROM activity WHERE actor_session_id = ? AND verb = ? "
                 "AND created_at > ? LIMIT 1",
@@ -3470,11 +3482,15 @@ class MemoryDatabase:
                         (space_id,),
                     )
                 ]
+                # Checkpoints live in each session's private space, so a room shows the
+                # latest checkpoint written by any of its current members.
                 checkpoint_row = connection.execute(
                     """
                     SELECT r.title, r.author_session_id, r.created_at
-                    FROM document_revisions AS r JOIN documents AS d ON d.id = r.document_id
-                    WHERE d.space_id = ? AND r.record_type = 'checkpoint'
+                    FROM document_revisions AS r
+                    JOIN space_memberships AS m
+                        ON m.session_id = r.author_session_id AND m.space_id = ?
+                    WHERE r.record_type = 'checkpoint'
                     ORDER BY r.created_at DESC LIMIT 1
                     """,
                     (space_id,),

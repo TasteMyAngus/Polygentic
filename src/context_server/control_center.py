@@ -40,6 +40,8 @@ STREAM_HEARTBEAT_SECONDS = 15.0
 # A stream ends on its own after this long and the browser reconnects with Last-Event-ID,
 # so a server shutdown never waits long on an open page.
 STREAM_LIFETIME_SECONDS = 30.0
+# Every open stream polls the shared database connection, so cap them across all pages.
+MAX_STREAMS = 8
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _STATIC_FILES = {
     "ui.js": "text/javascript; charset=utf-8",
@@ -162,6 +164,7 @@ async def activity_stream(
     after_id: int,
     *,
     still_signed_in: Callable[[], bool],
+    stopping: Callable[[], bool] = lambda: False,
     poll_seconds: float = STREAM_POLL_SECONDS,
     heartbeat_seconds: float = STREAM_HEARTBEAT_SECONDS,
     lifetime_seconds: float = STREAM_LIFETIME_SECONDS,
@@ -172,7 +175,7 @@ async def activity_stream(
     started = last_sent = clock()
     last_id = after_id
     yield "retry: 1000\n\n"
-    while still_signed_in() and clock() - started < lifetime_seconds:
+    while still_signed_in() and not stopping() and clock() - started < lifetime_seconds:
         rows = await asyncio.to_thread(database.activity_after, last_id, STREAM_BATCH)
         for row in rows:
             last_id = int(str(row["id"]))
@@ -196,11 +199,17 @@ def mount_control_center(
     """Add the /ui routes to the server's Starlette app."""
     operator_sessions = sessions or OperatorSessions()
     expected_digest = bytes.fromhex(operator_token_sha256) if operator_token_sha256 else None
+    open_streams = 0
 
-    def signed_in(request: Request) -> _OperatorSession | None:
+    def stopping() -> bool:
+        # main() sets this to the uvicorn server's exit flag, so streams end at shutdown.
+        flag = getattr(app.state, "control_center_stopping", None)
+        return bool(flag()) if callable(flag) else False
+
+    def signed_in(request: Request, *, touch: bool = True) -> _OperatorSession | None:
         if expected_digest is None:
             return None
-        return operator_sessions.lookup(request.cookies.get(COOKIE_NAME))
+        return operator_sessions.lookup(request.cookies.get(COOKIE_NAME), touch=touch)
 
     def same_origin(request: Request) -> bool:
         origin = request.headers.get("origin")
@@ -231,7 +240,7 @@ def mount_control_center(
             return _json({"error": "Sign-in must come from the control center page"}, 403)
         try:
             document = json.loads(await request.body())
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return _json({"error": "Send the token as JSON"}, 400)
         token = document.get("token") if isinstance(document, dict) else None
         if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARACTERS:
@@ -257,8 +266,9 @@ def mount_control_center(
         session = signed_in(request)
         if session is None:
             return _json({"error": "Not signed in"}, 401)
-        presented = request.headers.get(CSRF_HEADER, "")
-        if not same_origin(request) or not hmac.compare_digest(presented, session.csrf_token):
+        presented = request.headers.get(CSRF_HEADER, "").encode("utf-8", "surrogateescape")
+        expected_csrf = session.csrf_token.encode("ascii")
+        if not same_origin(request) or not hmac.compare_digest(presented, expected_csrf):
             return _json({"error": "Missing or wrong CSRF token"}, 403)
         operator_sessions.end(request.cookies.get(COOKIE_NAME))
         response = _json({"ok": True})
@@ -267,11 +277,15 @@ def mount_control_center(
 
     def guarded(
         handler: Callable[[Request, _OperatorSession], Awaitable[Response]],
+        *,
+        touch: bool = True,
     ) -> Callable[[Request], Awaitable[Response]]:
+        # Routes a page calls on its own (the stream and its reconnect check) pass
+        # touch=False, so an unattended tab still signs out after the idle limit.
         async def route(request: Request) -> Response:
             if not _is_local(request):
                 return _not_found()
-            session = signed_in(request)
+            session = signed_in(request, touch=touch)
             if session is None:
                 return _json({"error": "Sign in to the control center"}, 401)
             try:
@@ -311,6 +325,9 @@ def mount_control_center(
         return _json(detail)
 
     async def events(request: Request, session: _OperatorSession) -> Response:
+        nonlocal open_streams
+        if open_streams >= MAX_STREAMS:
+            return _json({"error": "Too many open control center pages"}, 429)
         header = request.headers.get("last-event-id")
         after: int
         if header is not None:
@@ -324,12 +341,25 @@ def mount_control_center(
             else:
                 after = requested
         cookie = request.cookies.get(COOKIE_NAME)
-        stream = activity_stream(
-            database,
-            after,
-            still_signed_in=lambda: operator_sessions.lookup(cookie, touch=False) is not None,
-        )
-        response = StreamingResponse(stream, media_type="text/event-stream")
+
+        async def counted() -> AsyncIterator[str]:
+            nonlocal open_streams
+            open_streams += 1
+            try:
+                async for chunk in activity_stream(
+                    database,
+                    after,
+                    still_signed_in=lambda: operator_sessions.lookup(cookie, touch=False)
+                    is not None,
+                    stopping=stopping,
+                    poll_seconds=STREAM_POLL_SECONDS,
+                    lifetime_seconds=STREAM_LIFETIME_SECONDS,
+                ):
+                    yield chunk
+            finally:
+                open_streams -= 1
+
+        response = StreamingResponse(counted(), media_type="text/event-stream")
         response.headers["x-accel-buffering"] = "no"
         return _with_headers(response)
 
@@ -339,11 +369,11 @@ def mount_control_center(
             Route("/ui/static/{name}", static, methods=["GET"]),
             Route("/ui/login", login, methods=["POST"]),
             Route("/ui/logout", logout, methods=["POST"]),
-            Route("/ui/api/me", guarded(me), methods=["GET"]),
+            Route("/ui/api/me", guarded(me, touch=False), methods=["GET"]),
             Route("/ui/api/world", guarded(world), methods=["GET"]),
             Route("/ui/api/activity", guarded(activity), methods=["GET"]),
             Route("/ui/api/requests/{request_id}", guarded(request_detail), methods=["GET"]),
-            Route("/ui/events", guarded(events), methods=["GET"]),
+            Route("/ui/events", guarded(events, touch=False), methods=["GET"]),
         ]
     )
     return operator_sessions

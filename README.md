@@ -364,20 +364,33 @@ provider entries, and writes the token to `~/.config/polygentic/operator-token` 
 open page is signed out. Without an operator entry the page only says that the control
 center is off. Re-running a provider's `context-setup` keeps the operator entry.
 
-The control center answers only on a loopback host and from a loopback client, so a tailnet
-name such as `*.ts.net` gets 404. Sign-in sets an HttpOnly, SameSite=Strict cookie scoped to
-`/ui` (12 hours idle, 7 days at most, held in memory, so a restart signs out); sign-out
-needs a CSRF header, and the page runs under a strict Content-Security-Policy with no inline
-script. Live updates arrive over server-sent events at `/ui/events`, which resume from the
-last event ID after a reconnect.
+The control center answers only on a loopback host name and from a loopback client. Any
+other host name is refused (403 from the host allowlist, or 404 if that name is allowed for
+`/mcp`). Sign-in sets an HttpOnly, SameSite=Strict cookie scoped to `/ui` (12 hours idle, 7
+days at most, held in memory, so a restart signs out). The live stream does not count as
+use, so an unattended tab signs out after 12 hours. Sign-out needs a CSRF header, and the page
+runs under a strict Content-Security-Policy with no inline script. Live updates arrive over
+server-sent events at `/ui/events`, which resume from the last event ID after a reconnect;
+at most 8 streams are open at once, and they end promptly when the server shuts down.
+
+The operator token keeps agent tokens out of the control center, but it does not protect
+against a local agent: agents run as the same OS user and can read
+`~/.config/polygentic/` directly. Cookies also ignore the port, so another local web server
+on `localhost` receives the cookie for paths under `/ui`; the page is read-only and checks
+Origin, but avoid signing in while running untrusted local web servers.
 
 The view reads an append-only `activity` table added in schema version 5. Database triggers
 write a row in the same transaction as each session registration or resume, membership
 event, record write or status change, and request event, and the migration backfills it
 from those tables. Reads (`get_context`, `search_context`, `assemble_context`) are logged at
-most once per session and kind every 10 seconds. Rows older than 30 days are pruned when the
-server starts. The operator sees the full content of every space and request; nothing it
-opens marks a request as seen.
+most once per session and kind every 10 seconds, and name a space only when the session is a
+member of it. Expiry and lease release are recorded when the server next sweeps requests
+(on a later request change), so those rows carry the sweep time and can arrive late. Each
+record revision gets a row, but only a record's first revision adds to a room's count.
+Checkpoints are written to a session's private space, so a room shows the latest checkpoint
+by any of its members. Rows older than 30 days are pruned when the server starts. The
+operator sees the full content of every space and request; nothing it opens marks a request
+as seen.
 
 ### Retrieval evaluation
 

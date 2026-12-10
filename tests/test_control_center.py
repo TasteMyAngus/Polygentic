@@ -12,6 +12,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
+from context_server import control_center
 from context_server.client_setup import ClientSetupError, prepare_operator_token
 from context_server.config import (
     ConfigurationError,
@@ -130,7 +131,12 @@ async def test_every_change_lands_in_the_activity_log(
     assert request["title"] == "Review the retry policy"
     assert "body" not in request
     record = rows[5]["record"]
-    assert record == {"id": record["id"], "title": "Retry policy notes", "record_type": "finding"}  # type: ignore[index]
+    assert record == {
+        "id": record["id"],  # type: ignore[index]
+        "title": "Retry policy notes",
+        "record_type": "finding",
+        "revision": 1,
+    }
     ids_in_order = [int(str(row["id"])) for row in rows]
     assert ids_in_order == sorted(ids_in_order)
 
@@ -509,5 +515,181 @@ async def test_same_origin_allowance_covers_only_the_control_center() -> None:
             "/mcp",
             headers={"authorization": f"Bearer {AGENT_TOKEN}", "origin": BASE},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert response.status_code == 403
+
+
+async def test_a_revision_is_logged_but_does_not_add_a_record(
+    populated: tuple[MemoryDatabase, MemoryService, dict[str, str]],
+) -> None:
+    database, memory, ids = populated
+    first = await memory.put_context(
+        provider="codex",
+        session_id=ids["owner"],
+        title="Draft",
+        content="First draft.",
+        record_type="note",
+        idempotency_key="draft-1",
+        space_id=ids["space"],
+    )
+    await memory.put_context(
+        provider="codex",
+        session_id=ids["owner"],
+        title="Draft, revised",
+        content="Second draft.",
+        record_type="note",
+        idempotency_key="draft-2",
+        space_id=ids["space"],
+        document_id=first.document_id,
+        expected_revision=first.revision,
+    )
+    rows = database.activity_after(0, 1000)
+    revisions = [
+        row["record"]["revision"]  # type: ignore[index]
+        for row in rows
+        if row["verb"] == "record_put" and row["record"]["id"] == first.document_id  # type: ignore[index]
+    ]
+    assert revisions == [1, 2]
+    world: dict[str, Any] = database.operator_world()
+    assert world["spaces"][0]["record_count"] == 2
+
+
+async def test_a_members_checkpoint_shows_in_their_room(
+    populated: tuple[MemoryDatabase, MemoryService, dict[str, str]],
+) -> None:
+    database, memory, ids = populated
+    await memory.put_checkpoint(
+        provider="claude",
+        session_id=ids["member"],
+        task_id="review",
+        content="Halfway through the retry review.",
+        expected_head_revision=0,
+        idempotency_key="cp-1",
+    )
+    world: dict[str, Any] = database.operator_world()
+    checkpoint = world["spaces"][0]["checkpoint"]
+    assert checkpoint is not None
+    assert checkpoint["author_session_id"] == ids["member"]
+    assert database.activity_after(0, 1000)[-1]["verb"] == "checkpoint_put"
+
+
+async def test_a_search_of_a_space_the_session_cannot_read_names_no_space(
+    populated: tuple[MemoryDatabase, MemoryService, dict[str, str]],
+) -> None:
+    database, memory, ids = populated
+    outsider = await memory.register_session("copilot", "Outsider", "outsider")
+    assert database.log_read("copilot", outsider.session_id, "context_searched", ids["space"])
+    assert database.activity_after(0, 1000)[-1]["space"] is None
+    assert database.log_read("claude", ids["member"], "context_searched", ids["space"])
+    space = database.activity_after(0, 1000)[-1]["space"]
+    assert space == {"id": ids["space"], "name": "Pairing", "type": "shared"}
+
+
+async def test_backfill_matches_what_the_triggers_wrote(tmp_path: Path) -> None:
+    data_dir = tmp_path / "full"
+    database = MemoryDatabase(data_dir)
+    memory = MemoryService(database, FakeEmbedder())
+    ids = await _populate(memory)
+    await memory.claim_request("claude", ids["member"], ids["request"])
+    await memory.respond_to_request(
+        provider="claude",
+        session_id=ids["member"],
+        request_id=ids["request"],
+        outcome="completed",
+        response="Fine as it is.",
+    )
+    await memory.revoke_membership("codex", ids["owner"], ids["space"], ids["member"])
+    live = [(row["verb"], row["actor"], row["space"], row["request"]) for row in database.activity_after(0, 1000)]
+    database.close()
+
+    connection = sqlite3.connect(data_dir / "context.sqlite3")
+    for (trigger,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'activity_%'"
+    ).fetchall():
+        connection.execute(f"DROP TRIGGER {trigger}")
+    connection.execute("DROP TABLE activity")
+    connection.execute("PRAGMA user_version = 4")
+    connection.commit()
+    connection.close()
+
+    migrated = MemoryDatabase(data_dir)
+    try:
+        backfilled = [
+            (row["verb"], row["actor"], row["space"], row["request"])
+            for row in migrated.activity_after(0, 1000)
+        ]
+    finally:
+        migrated.close()
+    assert backfilled == [row for row in live if row[0] != "session_resumed"]
+
+
+async def test_stream_ends_when_the_server_is_stopping(
+    populated: tuple[MemoryDatabase, MemoryService, dict[str, str]],
+) -> None:
+    database, _memory, _ids = populated
+    chunks = [
+        chunk
+        async for chunk in activity_stream(
+            database, 0, still_signed_in=lambda: True, stopping=lambda: True
+        )
+    ]
+    assert chunks == ["retry: 1000\n\n"]
+
+
+async def test_events_route_resumes_after_last_event_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control_center, "STREAM_LIFETIME_SECONDS", 0.2)
+    monkeypatch.setattr(control_center, "STREAM_POLL_SECONDS", 0.05)
+    database = MemoryDatabase()
+    settings = Settings(
+        credentials=(ProviderCredential("codex", _digest(AGENT_TOKEN)),),
+        operator_token_sha256=_digest(OPERATOR_TOKEN),
+    )
+    app = create_app(settings, memory_database=database, embedder=FakeEmbedder())
+    async with app.router.lifespan_context(app), _client(app) as client:
+        assert (await client.get("/ui/events")).status_code == 401
+        await _populate(MemoryService(database, FakeEmbedder()))
+        await _sign_in(client)
+        response = await client.get("/ui/events", headers={"last-event-id": "4"})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.headers["cache-control"] == "no-store"
+        sent = [
+            int(line.removeprefix("id: "))
+            for line in response.text.splitlines()
+            if line.startswith("id: ")
+        ]
+        assert sent == list(range(5, database.latest_activity_id() + 1))
+        bad = await client.get("/ui/events", headers={"last-event-id": "x"})
+        assert bad.status_code == 400
+        monkeypatch.setattr(control_center, "MAX_STREAMS", 0)
+        assert (await client.get("/ui/events")).status_code == 429
+
+
+async def test_a_remote_client_is_refused_even_on_a_loopback_name() -> None:
+    app = _app()
+    transport = httpx.ASGITransport(app=app, client=("203.0.113.5", 40000))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url=BASE
+    ) as client:
+        assert (await client.get("/ui")).status_code == 404
+        response = await client.post(
+            "/ui/login", json={"token": OPERATOR_TOKEN}, headers={"origin": BASE}
+        )
+        assert response.status_code == 404
+
+
+async def test_malformed_sign_in_and_csrf_input_is_refused_not_a_crash() -> None:
+    app = _app()
+    async with app.router.lifespan_context(app), _client(app) as client:
+        nested = "[" * 100_000 + "]" * 100_000
+        response = await client.post(
+            "/ui/login",
+            content=nested,
+            headers={"origin": BASE, "content-type": "application/json"},
+        )
+        assert response.status_code == 400
+        await _sign_in(client)
+        response = await client.post(
+            "/ui/logout", headers=[(b"origin", BASE.encode()), (b"x-polygentic-csrf", b"\xff\xfe")]
         )
         assert response.status_code == 403

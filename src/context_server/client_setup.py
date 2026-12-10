@@ -710,8 +710,10 @@ def prepare_operator_token(config_dir: Path, *, rotate: bool) -> tuple[Path, boo
         ],
         "operator": {"token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest()},
     }
-    _atomic_write(credentials_path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
+    # Token first: if the credential write then fails, a rerun simply makes a new token,
+    # whereas a digest without its token would need --rotate.
     _atomic_write(token_path, f"{token}\n".encode("ascii"))
+    _atomic_write(credentials_path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
     return token_path, True
 
 

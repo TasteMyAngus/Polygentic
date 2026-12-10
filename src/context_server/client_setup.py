@@ -192,7 +192,9 @@ def _claude_config_path(home: Path) -> Path:
     return config_home / ".claude.json"
 
 
-def _render_codex_config(config_path: Path, helper_path: Path) -> bytes | None:
+def _render_codex_config(
+    config_path: Path, helper_path: Path, endpoint: str = _ENDPOINT
+) -> bytes | None:
     _ensure_private_directory(config_path.parent)
     if config_path.is_symlink():
         raise ClientSetupError("Codex config.toml must not be a symbolic link")
@@ -213,7 +215,7 @@ def _render_codex_config(config_path: Path, helper_path: Path) -> bytes | None:
         raise ClientSetupError("Codex config.toml has an invalid mcp_servers table")
     existing = server_table.get(_CODEX_SERVER_NAME)
     expected = {
-        "url": _ENDPOINT,
+        "url": endpoint,
         "http_headers_helper": str(helper_path),
     }
     if existing is not None:
@@ -239,7 +241,7 @@ def _render_codex_config(config_path: Path, helper_path: Path) -> bytes | None:
 
     addition = (
         f"[mcp_servers.{_CODEX_SERVER_NAME}]\n"
-        f"url = {json.dumps(_ENDPOINT)}\n"
+        f"url = {json.dumps(endpoint)}\n"
         f"http_headers_helper = {json.dumps(str(helper_path))}\n"
     )
     separator = "" if not current_contents or current_contents.endswith("\n") else "\n"
@@ -257,11 +259,17 @@ def _configure_codex(config_path: Path, helper_path: Path) -> None:
         _atomic_write(config_path, updated_contents)
 
 
-def _claude_server_entry(helper_path: Path) -> dict[str, str]:
-    helper_command = f"{shlex.quote(str(helper_path))} --provider claude"
+def _claude_server_entry(
+    helper_path: Path, endpoint: str = _ENDPOINT, *, windows: bool = False
+) -> dict[str, str]:
+    # Claude Code runs headersHelper through the platform's shell, so quote for that shell.
+    arguments = [str(helper_path), "--provider", "claude"]
+    helper_command = (
+        subprocess.list2cmdline(arguments) if windows else shlex.join(arguments)
+    )
     return {
         "type": "http",
-        "url": _ENDPOINT,
+        "url": endpoint,
         "headersHelper": helper_command,
     }
 
@@ -292,8 +300,13 @@ def _validate_claude_config(config_path: Path, server_entry: dict[str, str]) -> 
     )
 
 
-def _configure_claude(claude_executable: str, config_path: Path, helper_path: Path) -> None:
-    server_entry = _claude_server_entry(helper_path)
+def _configure_claude(
+    claude_executable: str,
+    config_path: Path,
+    helper_path: Path,
+    server_entry: dict[str, str] | None = None,
+) -> None:
+    server_entry = server_entry or _claude_server_entry(helper_path)
     if _validate_claude_config(config_path, server_entry):
         return
     result = subprocess.run(
@@ -637,6 +650,12 @@ def auth_headers_main() -> None:
 
 
 def setup_main() -> None:
+    if sys.argv[1:2] == ["join"]:
+        # Joining a hub from another machine works on any platform and starts no service.
+        from context_server.join import join_main
+
+        join_main(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(
         description=(
             "Configure a local MCP client and start the private loopback Polygentic service "

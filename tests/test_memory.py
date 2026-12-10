@@ -737,7 +737,7 @@ async def test_persistent_store_reopens_with_sessions_and_vectors(tmp_path: Path
         second_database.close()
 
 
-def test_schema_v1_migrates_to_collaboration_schema_v4(tmp_path: Path) -> None:
+def test_schema_v1_migrates_to_current_schema(tmp_path: Path) -> None:
     data_dir = tmp_path / "legacy-memory"
     initial = MemoryDatabase(data_dir)
     initial.register_session("codex", "Legacy session", "legacy-registration")
@@ -752,6 +752,11 @@ def test_schema_v1_migrates_to_collaboration_schema_v4(tmp_path: Path) -> None:
     connection.execute("DROP TABLE space_memberships")
     connection.execute("DROP TABLE space_creation_requests")
     connection.execute("DROP INDEX session_space_owner")
+    for (trigger,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'activity_%'"
+    ).fetchall():
+        connection.execute(f"DROP TRIGGER {trigger}")
+    connection.execute("DROP TABLE activity")
     connection.execute("ALTER TABLE spaces DROP COLUMN archived_at")
     connection.execute("ALTER TABLE spaces DROP COLUMN name")
     connection.execute("ALTER TABLE spaces DROP COLUMN project_space_id")
@@ -776,7 +781,7 @@ def test_schema_v1_migrates_to_collaboration_schema_v4(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        assert version == 4
+        assert version == 5
         assert {
             "collab_requests",
             "collab_request_events",

@@ -47,6 +47,7 @@ class Settings:
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "::1")
     allowed_origins: tuple[str, ...] = ()
     local_github_oauth: LocalGitHubOAuth | None = None
+    operator_token_sha256: str | None = None
     data_dir: Path | None = None
     model_cache_dir: Path | None = None
     embedding_model: str = EMBEDDING_MODEL
@@ -79,6 +80,7 @@ class Settings:
         allowed_hosts = _parse_hosts(os.environ.get("CONTEXT_SERVER_ALLOWED_HOSTS"), default_hosts)
         allowed_origins = _parse_origins(os.environ.get("CONTEXT_SERVER_ALLOWED_ORIGINS"))
         credentials = load_credentials(Path(credential_file))
+        operator_token_sha256 = load_operator_digest(Path(credential_file))
         oauth = _load_local_github_oauth()
         if oauth is not None and host != "127.0.0.1":
             raise ConfigurationError("Local GitHub OAuth requires the 127.0.0.1 bind address")
@@ -105,6 +107,7 @@ class Settings:
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
             local_github_oauth=oauth,
+            operator_token_sha256=operator_token_sha256,
             data_dir=data_dir,
             model_cache_dir=model_cache_dir,
             embedding_model=embedding_model,
@@ -177,7 +180,7 @@ def _load_local_github_oauth() -> LocalGitHubOAuth | None:
     )
 
 
-def load_credentials(path: Path) -> tuple[ProviderCredential, ...]:
+def _read_credential_document(path: Path) -> dict[str, object]:
     if path.is_symlink():
         raise ConfigurationError("Credential file must not be a symbolic link")
     try:
@@ -198,6 +201,10 @@ def load_credentials(path: Path) -> tuple[ProviderCredential, ...]:
 
     if not isinstance(document, dict) or document.get("version") != 1:
         raise ConfigurationError("Credential file must use schema version 1")
+    return document
+
+
+def _parse_provider_credentials(document: dict[str, object]) -> tuple[ProviderCredential, ...]:
     entries = document.get("credentials")
     if not isinstance(entries, list) or not entries:
         raise ConfigurationError("Credential file must contain at least one credential")
@@ -226,6 +233,38 @@ def load_credentials(path: Path) -> tuple[ProviderCredential, ...]:
         credentials.append(ProviderCredential(provider, normalized_digest))
 
     return tuple(credentials)
+
+
+def _parse_operator_digest(
+    document: dict[str, object], credentials: tuple[ProviderCredential, ...]
+) -> str | None:
+    entry = document.get("operator")
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        raise ConfigurationError("The operator credential must be a JSON object")
+    token_sha256 = entry.get("token_sha256")
+    if not isinstance(token_sha256, str) or not _SHA256.fullmatch(token_sha256):
+        raise ConfigurationError("The operator credential needs a SHA-256 digest")
+    digest = token_sha256.lower()
+    # The operator and every agent provider must hold different secrets, so no agent
+    # token can ever open the control center, and the operator token never opens /mcp.
+    if any(credential.token_sha256 == digest for credential in credentials):
+        raise ConfigurationError("The operator token must differ from every provider token")
+    return digest
+
+
+def load_credentials(path: Path) -> tuple[ProviderCredential, ...]:
+    document = _read_credential_document(path)
+    credentials = _parse_provider_credentials(document)
+    _parse_operator_digest(document, credentials)
+    return credentials
+
+
+def load_operator_digest(path: Path) -> str | None:
+    """The operator credential's digest from the credential file, or None if it has none."""
+    document = _read_credential_document(path)
+    return _parse_operator_digest(document, _parse_provider_credentials(document))
 
 
 def _parse_hosts(value: str | None, defaults: tuple[str, ...]) -> tuple[str, ...]:

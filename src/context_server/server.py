@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -13,6 +14,7 @@ from starlette.applications import Starlette
 
 from context_server.auth import LocalGitHubOAuthProvider, ProviderTokenVerifier
 from context_server.config import Settings
+from context_server.control_center import mount_control_center
 from context_server.embeddings import Embedder, FastEmbedder
 from context_server.memory import (
     DEFAULT_CLAIM_MINUTES,
@@ -271,14 +273,17 @@ def create_app(
         include_superseded: bool = False,
     ) -> ContextRecord:
         """Read a record page, optionally including superseded history."""
-        return await memory.get_context(
-            authenticated_provider(),
+        provider = authenticated_provider()
+        record = await memory.get_context(
+            provider,
             session_id,
             document_id,
             offset,
             max_chars,
             include_superseded,
         )
+        await memory.note_read(provider, session_id, "context_read", record.space_id)
+        return record
 
     @mcp.tool(annotations=read_only)
     async def search_context(
@@ -291,8 +296,9 @@ def create_app(
         include_superseded: bool = False,
     ) -> SearchResponse:
         """Search authorized spaces; superseded history is opt-in."""
-        return await memory.search_context(
-            provider=authenticated_provider(),
+        provider = authenticated_provider()
+        response = await memory.search_context(
+            provider=provider,
             session_id=session_id,
             query=query,
             mode=mode,
@@ -301,6 +307,9 @@ def create_app(
             record_types=record_types,
             include_superseded=include_superseded,
         )
+        only_space = space_ids[0] if space_ids is not None and len(space_ids) == 1 else None
+        await memory.note_read(provider, session_id, "context_searched", only_space)
+        return response
 
     @mcp.tool(annotations=write_operation)
     async def supersede_context(
@@ -346,13 +355,16 @@ def create_app(
         max_chars: int = 6000,
     ) -> ContextAssembly:
         """Return the exact task checkpoint plus bounded supporting evidence."""
-        return await memory.assemble_context(
-            provider=authenticated_provider(),
+        provider = authenticated_provider()
+        assembly = await memory.assemble_context(
+            provider=provider,
             session_id=session_id,
             task_id=task_id,
             query=query,
             max_chars=max_chars,
         )
+        await memory.note_read(provider, session_id, "context_assembled")
+        return assembly
 
     @mcp.tool(annotations=write_operation)
     async def get_collaboration_setup(session_id: str) -> CollaborationSetup:
@@ -456,6 +468,7 @@ def create_app(
         return await memory.inbox_summary(authenticated_provider())
 
     app = mcp.http_app(path="/mcp")
+    mount_control_center(app, database, settings.operator_token_sha256)
     app.add_middleware(
         RequestBoundaryMiddleware,
         allowed_hosts=settings.allowed_hosts,
@@ -466,6 +479,7 @@ def create_app(
     @asynccontextmanager
     async def memory_lifespan(application: Starlette) -> AsyncIterator[None]:
         try:
+            await asyncio.to_thread(database.prune_activity)
             async with original_lifespan(application):
                 yield
         finally:
@@ -484,6 +498,8 @@ def main() -> None:
         port=settings.port,
         log_level="info",
         access_log=settings.local_github_oauth is None,
+        # Open control center streams would otherwise hold a shutdown open.
+        timeout_graceful_shutdown=5,
     )
 
 

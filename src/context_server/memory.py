@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
+import sqlite3
 from typing import Literal
 from uuid import uuid4
 
@@ -16,6 +18,8 @@ from context_server.storage import (
     ChunkInput,
     CollabRequestInfo,
     MemoryDatabase,
+    MemoryNotFoundError,
+    MemoryStorageError,
     RecordSnapshot,
     ResponseRecordInput,
     SearchCandidate,
@@ -25,6 +29,8 @@ from context_server.storage import (
     SupersessionReceipt,
     WriteReceipt,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 type RecordType = Literal[
     "note",
@@ -495,6 +501,17 @@ class MemoryService:
             embedding_model=self._embedding_model,
         )
         return _write_result(receipt, resolved_space_id)
+
+    async def note_read(
+        self, provider: str, session_id: str, verb: str, space_id: str | None = None
+    ) -> None:
+        """Add a coalesced read row to the activity log; never fails the read it follows."""
+        try:
+            await asyncio.to_thread(
+                self._database.log_read, provider, session_id, verb, space_id
+            )
+        except (MemoryStorageError, MemoryNotFoundError, sqlite3.Error):
+            _LOGGER.warning("Could not log a %s activity row", verb, exc_info=True)
 
     async def get_context(
         self,

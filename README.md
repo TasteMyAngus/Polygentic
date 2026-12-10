@@ -341,6 +341,44 @@ instead. See the
 [client session workflow](docs/client-workflow.md#collaboration-requests) for installing it
 as a Claude Code hook.
 
+### Control center (watch-only)
+
+The server also serves a read-only live view at `http://127.0.0.1:8000/ui`. Each session is
+a small pixel avatar in a room for each project or shared space it has joined; avatars walk
+between rooms as they claim and answer collaboration requests, and a feed and timeline list
+what happened. The timeline can pause, step back through history and return to live. Nothing
+on the page changes server state yet.
+
+The page needs its own operator credential, which is separate from every agent token: an
+agent token never opens it, and the operator token is refused on `/mcp`. Create it once,
+then restart the server so it loads the new digest:
+
+```sh
+.venv/bin/context-operator-token
+launchctl kickstart -k "gui/$(id -u)/com.polygentic.context-server"
+```
+
+This adds an `"operator": {"token_sha256": ...}` entry to `credentials.json`, keeps the
+provider entries, and writes the token to `~/.config/polygentic/operator-token` (mode
+0600). Paste that token on the sign-in page. `--rotate` replaces it; after the restart every
+open page is signed out. Without an operator entry the page only says that the control
+center is off. Re-running a provider's `context-setup` keeps the operator entry.
+
+The control center answers only on a loopback host and from a loopback client, so a tailnet
+name such as `*.ts.net` gets 404. Sign-in sets an HttpOnly, SameSite=Strict cookie scoped to
+`/ui` (12 hours idle, 7 days at most, held in memory, so a restart signs out); sign-out
+needs a CSRF header, and the page runs under a strict Content-Security-Policy with no inline
+script. Live updates arrive over server-sent events at `/ui/events`, which resume from the
+last event ID after a reconnect.
+
+The view reads an append-only `activity` table added in schema version 5. Database triggers
+write a row in the same transaction as each session registration or resume, membership
+event, record write or status change, and request event, and the migration backfills it
+from those tables. Reads (`get_context`, `search_context`, `assemble_context`) are logged at
+most once per session and kind every 10 seconds. Rows older than 30 days are pruned when the
+server starts. The operator sees the full content of every space and request; nothing it
+opens marks a request as seen.
+
 ### Retrieval evaluation
 
 Run the local synthetic retrieval benchmark with:

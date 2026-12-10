@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polygentic control center</title>
+<link rel="stylesheet" href="/ui/static/ui.css">
+</head>
+<body>
+<header>
+  <h1>Polygentic control center</h1>
+  <span class="pill"><span class="dot off" id="dot"></span><span id="conn">Connecting</span></span>
+  <span class="pill">Watching as operator</span>
+  <button class="btn small" id="signout" type="button">Sign out</button>
+</header>
+<main>
+  <section aria-label="World">
+    <div class="stage">
+      <canvas id="cv" width="984" height="360" aria-label="Pixel map of shared spaces with agent avatars"></canvas>
+      <div class="ticker" aria-live="polite"><time id="tk-time"></time><span id="tk-text">Loading…</span></div>
+    </div>
+    <div class="timeline">
+      <button class="btn" id="play" type="button">Pause</button>
+      <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Activity timeline">
+      <button class="btn gold" id="live" type="button">Live</button>
+      <div class="tl-label" id="tl-label"></div>
+    </div>
+    <div class="legend">
+      <span><b>Letter</b> request</span><span><b>Envelope</b> invite</span><span><b>!</b> unread request</span>
+      <span><b>Book</b> record</span><span><b>Fire</b> checkpoint</span><span><b>zzz</b> not seen for 15 min</span>
+    </div>
+  </section>
+  <aside class="panel" aria-label="Details">
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" id="t-inspect" aria-selected="true" type="button">Inspect</button>
+      <button class="tab" role="tab" id="t-activity" aria-selected="false" type="button">Activity</button>
+    </div>
+    <div class="body" id="pbody"></div>
+  </aside>
+</main>
+<script src="/ui/static/ui.js"></script>
+</body>
+</html>

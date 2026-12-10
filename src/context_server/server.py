@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
+import mcp.types as mt
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools.base import ToolResult
 from key_value.aio.protocols import AsyncKeyValue
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
@@ -16,6 +22,7 @@ from context_server.auth import LocalGitHubOAuthProvider, ProviderTokenVerifier
 from context_server.config import Settings
 from context_server.control_center import mount_control_center
 from context_server.embeddings import Embedder, FastEmbedder
+from context_server.machines import ENROLL_PATH, EnrollmentEndpoint, MachineTokenVerifier
 from context_server.memory import (
     DEFAULT_CLAIM_MINUTES,
     DEFAULT_REQUEST_EXPIRY_MINUTES,
@@ -46,7 +53,7 @@ from context_server.memory import (
     WakePolicy,
 )
 from context_server.middleware import RequestBoundaryMiddleware
-from context_server.storage import MemoryDatabase, MemoryStorageError
+from context_server.storage import ACTING_MACHINE, MemoryDatabase, MemoryStorageError
 
 MAX_ECHO_CHARACTERS = 2048
 
@@ -76,22 +83,36 @@ and never put secrets in a request or a record.
 """
 
 
+class ActingMachineMiddleware(Middleware):
+    """Run each tool call as the machine its credential belongs to.
+
+    Storage matches every session lookup against that machine, so a credential from one
+    machine cannot act as another machine's sessions. A token without a machine is refused
+    rather than treated as the hub's.
+    """
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        access_token = get_access_token()
+        machine = None if access_token is None else access_token.claims.get("machine")
+        if not isinstance(machine, str):
+            raise TypeError("Authenticated machine identity is unavailable")
+        reset_token = ACTING_MACHINE.set(machine)
+        try:
+            return await call_next(context)
+        finally:
+            ACTING_MACHINE.reset(reset_token)
+
+
 def create_app(
     settings: Settings,
     oauth_client_storage: AsyncKeyValue | None = None,
     memory_database: MemoryDatabase | None = None,
     embedder: Embedder | None = None,
 ) -> Starlette:
-    verifier: AuthProvider
-    if settings.local_github_oauth is None:
-        verifier = ProviderTokenVerifier(settings.credentials)
-    else:
-        verifier = LocalGitHubOAuthProvider(
-            settings.local_github_oauth,
-            settings.credentials,
-            settings.port,
-            client_storage=oauth_client_storage,
-        )
     database = memory_database or MemoryDatabase(settings.data_dir)
     try:
         database.validate_embedding_model(settings.embedding_model)
@@ -99,12 +120,25 @@ def create_app(
         if memory_database is None:
             database.close()
         raise
+    machine_tokens = MachineTokenVerifier(database) if settings.remote_port else None
+    verifier: AuthProvider
+    if settings.local_github_oauth is None:
+        verifier = ProviderTokenVerifier(settings.credentials, machine_tokens)
+    else:
+        verifier = LocalGitHubOAuthProvider(
+            settings.local_github_oauth,
+            settings.credentials,
+            settings.port,
+            client_storage=oauth_client_storage,
+            machine_tokens=machine_tokens,
+        )
     memory = MemoryService(
         database,
         embedder or FastEmbedder(settings.model_cache_dir, settings.embedding_model),
         settings.embedding_model,
     )
     mcp = FastMCP(name="Context Server", instructions=SERVER_INSTRUCTIONS, auth=verifier)
+    mcp.add_middleware(ActingMachineMiddleware())
     read_only = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
     )
@@ -129,8 +163,8 @@ def create_app(
 
     @mcp.tool(annotations=read_only)
     def whoami() -> dict[str, str]:
-        """Return the provider identity bound to the authenticated bearer token."""
-        return {"provider": authenticated_provider()}
+        """Return the provider and machine bound to the authenticated bearer token."""
+        return {"provider": authenticated_provider(), "machine": ACTING_MACHINE.get()}
 
     @mcp.tool(annotations=read_only)
     def echo(text: str) -> dict[str, str | int]:
@@ -469,10 +503,14 @@ def create_app(
 
     app = mcp.http_app(path="/mcp")
     mount_control_center(app, database, settings.operator_token_sha256)
+    if settings.remote_port is not None:
+        app.add_route(ENROLL_PATH, EnrollmentEndpoint(database).handle, methods=["POST"])
     app.add_middleware(
         RequestBoundaryMiddleware,
         allowed_hosts=settings.allowed_hosts,
         allowed_origins=settings.allowed_origins,
+        remote_port=settings.remote_port,
+        remote_allowed_hosts=settings.remote_allowed_hosts,
     )
     original_lifespan = app.router.lifespan_context
 
@@ -489,6 +527,19 @@ def create_app(
     return app
 
 
+def _listening_socket(host: str, port: int) -> socket.socket:
+    family = socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.set_inheritable(True)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 def main() -> None:
     settings = Settings.from_environment()
     app = create_app(settings)
@@ -503,7 +554,20 @@ def main() -> None:
     )
     # Open control center streams watch this flag and end, so they never hold a shutdown.
     app.state.control_center_stopping = lambda: server.should_exit
-    server.run()
+    if settings.remote_port is None:
+        server.run()
+        return
+    # Both ports bind the same loopback address. Requests are routed by the port of the
+    # socket they arrived on, which RequestBoundaryMiddleware reads from the ASGI scope.
+    sockets: list[Any] = [
+        _listening_socket(settings.host, settings.port),
+        _listening_socket(settings.host, settings.remote_port),
+    ]
+    try:
+        server.run(sockets=sockets)
+    finally:
+        for sock in sockets:
+            sock.close()
 
 
 if __name__ == "__main__":

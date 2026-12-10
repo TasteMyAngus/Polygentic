@@ -21,21 +21,37 @@ from mcp.server.auth.settings import RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull
 
 from context_server.config import LocalGitHubOAuth, ProviderCredential
+from context_server.machines import LISTENER, REMOTE_LISTENER, MachineTokenVerifier
+from context_server.storage import LOCAL_MACHINE
 
 
 class ProviderTokenVerifier(TokenVerifier):
-    """Verify high-entropy bearer tokens using provider-bound digests."""
+    """Verify high-entropy bearer tokens using provider-bound digests.
 
-    def __init__(self, credentials: Sequence[ProviderCredential]) -> None:
+    On the local listener these are the credential file's tokens, which belong to the hub's
+    own machine. On the remote listener only machine credentials are accepted, so a hub
+    token that leaks to another machine opens nothing from there.
+    """
+
+    def __init__(
+        self,
+        credentials: Sequence[ProviderCredential],
+        machine_tokens: MachineTokenVerifier | None = None,
+    ) -> None:
         super().__init__(required_scopes=["mcp:connect"])
         self._credentials = tuple(
             (credential.provider, bytes.fromhex(credential.token_sha256))
             for credential in credentials
         )
+        self._machine_tokens = machine_tokens
 
     async def verify_token(self, token: str) -> AccessToken | None:
         if not token or len(token) > 4096:
             return None
+        if LISTENER.get() == REMOTE_LISTENER:
+            if self._machine_tokens is None:
+                return None
+            return await self._machine_tokens.verify_token(token)
 
         presented_digest = hashlib.sha256(token.encode("utf-8")).digest()
         provider: str | None = None
@@ -51,7 +67,7 @@ class ProviderTokenVerifier(TokenVerifier):
             client_id=provider,
             scopes=["mcp:connect"],
             expires_at=None,
-            claims={"provider": provider},
+            claims={"provider": provider, "machine": LOCAL_MACHINE},
         )
 
 
@@ -64,6 +80,7 @@ class LocalGitHubOAuthProvider(GitHubProvider):
         credentials: Sequence[ProviderCredential],
         port: int,
         client_storage: AsyncKeyValue | None = None,
+        machine_tokens: MachineTokenVerifier | None = None,
     ) -> None:
         base_url = oauth.external_base_url or f"http://localhost:{port}"
         allowed_redirect_uris = ["http://localhost:*", "http://127.0.0.1:*"]
@@ -79,7 +96,7 @@ class LocalGitHubOAuthProvider(GitHubProvider):
         )
         self.required_scopes = []
         self.revocation_options = RevocationOptions(enabled=True)
-        self._bearer_verifier = ProviderTokenVerifier(credentials)
+        self._bearer_verifier = ProviderTokenVerifier(credentials, machine_tokens)
         self._admin_user_id = oauth.admin_user_id
         self._provider = oauth.provider
 
@@ -110,7 +127,9 @@ class LocalGitHubOAuthProvider(GitHubProvider):
         if not token or len(token) > 4096:
             return None
         bearer = await self._bearer_verifier.verify_token(token)
-        if bearer is not None:
+        if bearer is not None or LISTENER.get() == REMOTE_LISTENER:
+            # GitHub sign-in is for the hub's own clients; the remote port takes only
+            # machine credentials, which the bearer verifier has already checked.
             return bearer
         authenticated = await super().verify_token(token)
         if authenticated is None or authenticated.claims.get("sub") != self._admin_user_id:
@@ -120,7 +139,11 @@ class LocalGitHubOAuthProvider(GitHubProvider):
             client_id=authenticated.client_id,
             scopes=authenticated.scopes,
             expires_at=authenticated.expires_at,
-            claims={"provider": self._provider, "sub": self._admin_user_id},
+            claims={
+                "provider": self._provider,
+                "sub": self._admin_user_id,
+                "machine": LOCAL_MACHINE,
+            },
         )
 
     async def revoke_token(self, token: OAuthAccessToken | RefreshToken) -> None:

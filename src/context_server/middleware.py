@@ -7,35 +7,75 @@ from urllib.parse import urlsplit
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from context_server.machines import (
+    ENROLL_PATH,
+    LISTENER,
+    LOCAL_LISTENER,
+    REMOTE_LISTENER,
+    Listener,
+)
+
 MAX_REQUEST_BODY_BYTES = 1024 * 1024
 MAX_REQUESTS_PER_MINUTE = 600
+# Remote machines share their own budget, so they cannot use up the hub's agents' budget.
+MAX_REMOTE_REQUESTS_PER_MINUTE = 300
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class RequestBoundaryMiddleware:
-    """Enforce request boundaries before MCP and OAuth routes run."""
+    """Enforce request boundaries before MCP and OAuth routes run.
+
+    With a remote port configured, a request that arrived on that port is remote: it must
+    name one of the remote hosts, carry no browser origin, and ask only for /mcp or the
+    enrollment route. Which port a request arrived on comes from the listening socket
+    (the ASGI ``server`` field), never from a header, so a forwarded header cannot make a
+    remote request look local.
+    """
 
     def __init__(
         self,
         app: ASGIApp,
         allowed_hosts: tuple[str, ...],
         allowed_origins: tuple[str, ...],
+        remote_port: int | None = None,
+        remote_allowed_hosts: tuple[str, ...] = (),
     ) -> None:
         self.app = app
         self.allowed_hosts = frozenset(host.lower().rstrip(".") for host in allowed_hosts)
         self.allowed_origins = frozenset(origin.lower() for origin in allowed_origins)
+        self.remote_port = remote_port
+        self.remote_allowed_hosts = frozenset(
+            host.lower().rstrip(".") for host in remote_allowed_hosts
+        )
         self._request_timestamps: deque[float] = deque()
+        self._remote_request_timestamps: deque[float] = deque()
+
+    def _listener(self, scope: Scope) -> Listener:
+        server = scope.get("server")
+        if (
+            self.remote_port is not None
+            and server is not None
+            and len(server) == 2
+            and server[1] == self.remote_port
+        ):
+            return REMOTE_LISTENER
+        return LOCAL_LISTENER
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        listener = self._listener(scope)
         headers = scope.get("headers", [])
         hosts = [value for name, value in headers if name.lower() == b"host"]
         origins = [value for name, value in headers if name.lower() == b"origin"]
         if len(hosts) != 1 or len(origins) > 1:
+            await self._forbidden(send)
+            return
+        if listener == REMOTE_LISTENER and origins:
+            # No browser page is served to remote machines, so no browser request is valid.
             await self._forbidden(send)
             return
 
@@ -55,9 +95,21 @@ class RequestBoundaryMiddleware:
             or parsed_host.fragment
             or parsed_host.username is not None
             or parsed_host.password is not None
-            or hostname.lower().rstrip(".") not in self.allowed_hosts
+            or hostname.lower().rstrip(".")
+            not in (
+                self.remote_allowed_hosts if listener == REMOTE_LISTENER else self.allowed_hosts
+            )
         ):
             await self._forbidden(send)
+            return
+
+        path = scope.get("path", "")
+        if listener == REMOTE_LISTENER:
+            if not (path == "/mcp" or path.startswith("/mcp/") or path == ENROLL_PATH):
+                await self._respond(send, 404, b"Not found")
+                return
+        elif path == ENROLL_PATH:
+            await self._respond(send, 404, b"Not found")
             return
 
         if origins:
@@ -88,12 +140,15 @@ class RequestBoundaryMiddleware:
                 await self._forbidden(send)
                 return
 
-        if not self._allow_request():
+        timestamps, limit = (
+            (self._remote_request_timestamps, MAX_REMOTE_REQUESTS_PER_MINUTE)
+            if listener == REMOTE_LISTENER
+            else (self._request_timestamps, MAX_REQUESTS_PER_MINUTE)
+        )
+        if not self._allow_request(timestamps, limit):
             retry_after = max(
                 1,
-                math.ceil(
-                    RATE_LIMIT_WINDOW_SECONDS - (time.monotonic() - self._request_timestamps[0])
-                ),
+                math.ceil(RATE_LIMIT_WINDOW_SECONDS - (time.monotonic() - timestamps[0])),
             )
             await self._respond(
                 send,
@@ -148,18 +203,20 @@ class RequestBoundaryMiddleware:
                 return body_message
             return await receive()
 
-        await self.app(scope, replay_receive, send)
+        listener_token = LISTENER.set(listener)
+        try:
+            await self.app(scope, replay_receive, send)
+        finally:
+            LISTENER.reset(listener_token)
 
-    def _allow_request(self) -> bool:
+    @staticmethod
+    def _allow_request(timestamps: deque[float], limit: int) -> bool:
         now = time.monotonic()
-        while (
-            self._request_timestamps
-            and now - self._request_timestamps[0] >= RATE_LIMIT_WINDOW_SECONDS
-        ):
-            self._request_timestamps.popleft()
-        if len(self._request_timestamps) >= MAX_REQUESTS_PER_MINUTE:
+        while timestamps and now - timestamps[0] >= RATE_LIMIT_WINDOW_SECONDS:
+            timestamps.popleft()
+        if len(timestamps) >= limit:
             return False
-        self._request_timestamps.append(now)
+        timestamps.append(now)
         return True
 
     @staticmethod

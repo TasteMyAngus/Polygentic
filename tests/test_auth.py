@@ -40,7 +40,7 @@ async def test_verifier_binds_identity_to_matching_digest() -> None:
 
     assert access_token is not None
     assert access_token.client_id == "codex"
-    assert access_token.claims == {"provider": "codex"}
+    assert access_token.claims == {"provider": "codex", "machine": "local"}
     assert await verifier.verify_token("different-token") is None
 
 
@@ -86,7 +86,7 @@ async def test_local_oauth_requires_admin_and_preserves_bearer_identity(
     assert codex is not None and codex.claims["provider"] == "codex"
     assert claude is not None and claude.claims["provider"] == "claude"
     assert claude.token == "oauth-admin"
-    assert claude.claims == {"provider": "claude", "sub": "42"}
+    assert claude.claims == {"provider": "claude", "sub": "42", "machine": "local"}
     assert await auth.verify_token("oauth-other") is None
     assert await auth.verify_token("invalid") is None
 
@@ -144,7 +144,7 @@ async def test_local_oauth_checks_real_proxy_token_and_upstream_identity(
     verified = await auth.verify_token(token)
     assert verified is not None
     assert verified.token == token
-    assert verified.claims == {"provider": "claude", "sub": "42"}
+    assert verified.claims == {"provider": "claude", "sub": "42", "machine": "local"}
     subject = "43"
     assert await auth.verify_token(token) is None
     subject = None

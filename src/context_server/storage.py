@@ -4,11 +4,14 @@ import hashlib
 import json
 import math
 import os
+import re
+import secrets
 import sqlite3
 import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +24,17 @@ import sqlite_vec  # type: ignore[import-untyped]
 from context_server import platform_support
 from context_server.embeddings import EMBEDDING_DIMENSIONS
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
+LOCAL_MACHINE = "local"
+# The machine a call acts for. The MCP server sets it from the caller's credential for each
+# tool call; code that opens the database directly (tests, maintenance commands) acts as the
+# hub's own machine. Sessions belong to one machine, and every lookup of a session by ID
+# matches it, so a credential from one machine cannot act as another machine's sessions.
+ACTING_MACHINE: ContextVar[str] = ContextVar("polygentic_acting_machine", default=LOCAL_MACHINE)
+_ENROLLMENT_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"
+_ENROLLMENT_CODE_LENGTH = 12
+_PROVIDER_ID = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+_MACHINE_NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 _MAX_TOP_K = 50
 MAX_REQUEST_HOPS = 3
 MAX_OPEN_REQUESTS_PER_TARGET = 50
@@ -57,6 +70,7 @@ class SessionInfo:
     session_space_id: str
     created_at: str
     last_seen_at: str
+    machine: str = LOCAL_MACHINE
 
 
 @dataclass(frozen=True)
@@ -108,6 +122,56 @@ class SpaceInvitationInfo:
 class RegisteredSessionInfo:
     session_id: str
     provider: str
+    machine: str = LOCAL_MACHINE
+
+
+@dataclass(frozen=True)
+class MachineCredential:
+    """An active machine credential, as the token verifier sees it."""
+
+    credential_id: str
+    machine: str
+    provider: str
+    last_used_at: str | None
+
+
+@dataclass(frozen=True)
+class EnrollmentCode:
+    code: str
+    machine: str
+    provider: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class IssuedMachineToken:
+    token: str
+    machine: str
+    provider: str
+
+
+@dataclass(frozen=True)
+class MachineProviderInfo:
+    provider: str
+    created_at: str
+    last_used_at: str | None
+
+
+@dataclass(frozen=True)
+class MachineInfo:
+    machine: str
+    created_at: str | None
+    revoked_at: str | None
+    providers: tuple[MachineProviderInfo, ...]
+    sessions: int
+    pending_enrollments: int
+
+
+@dataclass(frozen=True)
+class MachineRevocation:
+    machine: str
+    revoked_credentials: int
+    cancelled_requests: int
 
 
 @dataclass(frozen=True)
@@ -599,18 +663,25 @@ class MemoryDatabase:
             self._migrate_v2_to_v3()
             self._migrate_v3_to_v4()
             self._migrate_v4_to_v5()
+            self._migrate_v5_to_v6()
             return
         if current_version == 2:
             self._migrate_v2_to_v3()
             self._migrate_v3_to_v4()
             self._migrate_v4_to_v5()
+            self._migrate_v5_to_v6()
             return
         if current_version == 3:
             self._migrate_v3_to_v4()
             self._migrate_v4_to_v5()
+            self._migrate_v5_to_v6()
             return
         if current_version == 4:
             self._migrate_v4_to_v5()
+            self._migrate_v5_to_v6()
+            return
+        if current_version == 5:
+            self._migrate_v5_to_v6()
             return
         self._connection.executescript(
             """
@@ -720,6 +791,7 @@ class MemoryDatabase:
         self._migrate_v2_to_v3()
         self._migrate_v3_to_v4()
         self._migrate_v4_to_v5()
+        self._migrate_v5_to_v6()
 
     def _migrate_v1_to_v2(self) -> None:
         self._connection.executescript(
@@ -1033,6 +1105,50 @@ class MemoryDatabase:
             """
         )
 
+    def _migrate_v5_to_v6(self) -> None:
+        # Machines: every session belongs to the machine whose credential registered it.
+        # Sessions that existed before machines did were all registered on the hub, so they
+        # belong to the local machine. Remote machines and their credentials live here, not
+        # in the credential file, so the operator can issue and revoke them while the server
+        # runs. Only digests of tokens and enrollment codes are stored.
+        self._connection.executescript(
+            f"""
+            BEGIN IMMEDIATE;
+            ALTER TABLE sessions ADD COLUMN machine TEXT NOT NULL DEFAULT '{LOCAL_MACHINE}';
+            CREATE INDEX sessions_by_machine
+                ON sessions(machine, provider, last_seen_at DESC);
+
+            CREATE TABLE machines (
+                name TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+
+            CREATE TABLE machine_credentials (
+                id TEXT PRIMARY KEY,
+                machine TEXT NOT NULL REFERENCES machines(name),
+                provider TEXT NOT NULL,
+                token_sha256 TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                revoked_at TEXT
+            );
+            CREATE UNIQUE INDEX machine_credentials_active
+                ON machine_credentials(machine, provider) WHERE revoked_at IS NULL;
+
+            CREATE TABLE machine_enrollments (
+                code_sha256 TEXT PRIMARY KEY,
+                machine TEXT NOT NULL REFERENCES machines(name),
+                provider TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT
+            );
+            PRAGMA user_version = 6;
+            COMMIT;
+            """
+        )
+
     @staticmethod
     def _now() -> str:
         return datetime.now(UTC).isoformat(timespec="microseconds")
@@ -1047,14 +1163,15 @@ class MemoryDatabase:
             session_space_id=row["session_space_id"],
             created_at=row["created_at"],
             last_seen_at=row["last_seen_at"],
+            machine=row["machine"],
         )
 
     def _get_session(
         self, connection: sqlite3.Connection, provider: str, session_id: str
     ) -> sqlite3.Row:
         row = connection.execute(
-            "SELECT * FROM sessions WHERE id = ? AND provider = ?",
-            (session_id, provider),
+            "SELECT * FROM sessions WHERE id = ? AND provider = ? AND machine = ?",
+            (session_id, provider, ACTING_MACHINE.get()),
         ).fetchone()
         if row is None:
             raise MemoryNotFoundError("Session not found for authenticated provider")
@@ -1064,13 +1181,17 @@ class MemoryDatabase:
         registration_hash = hashlib.sha256(
             json.dumps({"label": label}, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+        machine = ACTING_MACHINE.get()
         with self._transaction() as connection:
             existing = connection.execute(
                 "SELECT * FROM sessions WHERE provider = ? AND registration_key = ?",
                 (provider, idempotency_key),
             ).fetchone()
             if existing is not None:
-                if existing["registration_hash"] != registration_hash:
+                if (
+                    existing["registration_hash"] != registration_hash
+                    or existing["machine"] != machine
+                ):
                     raise MemoryConflictError("Registration idempotency key was reused")
                 return self._session_info(existing)
 
@@ -1099,8 +1220,8 @@ class MemoryDatabase:
                 """
                 INSERT INTO sessions(
                     id, provider, label, provider_space_id, session_space_id,
-                    registration_key, registration_hash, created_at, last_seen_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    registration_key, registration_hash, created_at, last_seen_at, machine
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -1112,6 +1233,7 @@ class MemoryDatabase:
                     registration_hash,
                     now,
                     now,
+                    machine,
                 ),
             )
             return SessionInfo(
@@ -1122,14 +1244,16 @@ class MemoryDatabase:
                 session_space_id=session_space_id,
                 created_at=now,
                 last_seen_at=now,
+                machine=machine,
             )
 
     def list_sessions(self, provider: str) -> list[SessionInfo]:
         with self._lock:
             self._ensure_open()
             rows = self._connection.execute(
-                "SELECT * FROM sessions WHERE provider = ? ORDER BY last_seen_at DESC, id",
-                (provider,),
+                "SELECT * FROM sessions WHERE provider = ? AND machine = ? "
+                "ORDER BY last_seen_at DESC, id",
+                (provider, ACTING_MACHINE.get()),
             ).fetchall()
             return [self._session_info(row) for row in rows]
 
@@ -1151,6 +1275,7 @@ class MemoryDatabase:
                 session_space_id=str(updated["session_space_id"]),
                 created_at=str(updated["created_at"]),
                 last_seen_at=now,
+                machine=str(updated["machine"]),
             )
 
     def session_space(self, provider: str, session_id: str) -> str:
@@ -1208,11 +1333,13 @@ class MemoryDatabase:
         with self._lock:
             self._ensure_open()
             rows = self._connection.execute(
-                "SELECT id, provider FROM sessions ORDER BY provider, id"
+                "SELECT id, provider, machine FROM sessions ORDER BY provider, machine, id"
             ).fetchall()
             return [
                 RegisteredSessionInfo(
-                    session_id=str(row["id"]), provider=str(row["provider"])
+                    session_id=str(row["id"]),
+                    provider=str(row["provider"]),
+                    machine=str(row["machine"]),
                 )
                 for row in rows
             ]
@@ -2362,9 +2489,9 @@ class MemoryDatabase:
             self._ensure_open()
             now = self._now()
             sessions = self._connection.execute(
-                "SELECT id, label FROM sessions WHERE provider = ? "
+                "SELECT id, label FROM sessions WHERE provider = ? AND machine = ? "
                 "ORDER BY last_seen_at DESC, id",
-                (provider,),
+                (provider, ACTING_MACHINE.get()),
             ).fetchall()
             counts: list[InboxCount] = []
             for session in sessions:
@@ -2389,6 +2516,283 @@ class MemoryDatabase:
                 if entry.open_requests or entry.invited_requests or entry.answered_requests:
                     counts.append(entry)
             return counts
+
+    # Machines -----------------------------------------------------------------------------
+
+    @staticmethod
+    def _secret_digest(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def normalize_enrollment_code(code: str) -> str | None:
+        """The canonical form of an enrollment code as typed, or None if it cannot be one."""
+        if len(code) > 64:
+            return None
+        cleaned = "".join(code.split()).replace("-", "").upper()
+        if len(cleaned) != _ENROLLMENT_CODE_LENGTH or any(
+            character not in _ENROLLMENT_ALPHABET for character in cleaned
+        ):
+            return None
+        return cleaned
+
+    def create_enrollment(
+        self, machine: str, provider: str, lifetime: timedelta, *, new_machine: bool
+    ) -> EnrollmentCode:
+        """Issue a one-time code that a machine exchanges for one provider's token.
+
+        ``new_machine`` adds the machine and refuses a name already in use; otherwise the
+        machine must exist and not be revoked, and the code rotates that provider's token:
+        the old token keeps working until the new code is redeemed. Issuing a code ends any
+        earlier unused code for the same machine and provider.
+        """
+        _validate_machine_name(machine)
+        if not _PROVIDER_ID.fullmatch(provider):
+            raise ValueError("Provider IDs must be 2-32 lowercase letters, digits, or hyphens")
+        if not timedelta(minutes=1) <= lifetime <= timedelta(hours=24):
+            raise ValueError("An enrollment code must last between 1 minute and 24 hours")
+        code = "".join(
+            secrets.choice(_ENROLLMENT_ALPHABET) for _ in range(_ENROLLMENT_CODE_LENGTH)
+        )
+        with self._transaction() as connection:
+            now = self._now()
+            row = connection.execute(
+                "SELECT revoked_at FROM machines WHERE name = ?", (machine,)
+            ).fetchone()
+            if new_machine:
+                if row is not None:
+                    raise MemoryConflictError(f"Machine '{machine}' already exists")
+                connection.execute(
+                    "INSERT INTO machines(name, created_at) VALUES (?, ?)", (machine, now)
+                )
+            elif row is None:
+                raise MemoryNotFoundError(f"No machine named '{machine}'")
+            elif row["revoked_at"] is not None:
+                raise MemoryAccessError(
+                    f"Machine '{machine}' was revoked; add it again under a new name"
+                )
+            connection.execute(
+                """
+                UPDATE machine_enrollments SET expires_at = ?
+                WHERE machine = ? AND provider = ? AND used_at IS NULL AND expires_at > ?
+                """,
+                (now, machine, provider, now),
+            )
+            expires_at = (datetime.fromisoformat(now) + lifetime).isoformat(
+                timespec="microseconds"
+            )
+            connection.execute(
+                """
+                INSERT INTO machine_enrollments(
+                    code_sha256, machine, provider, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (self._secret_digest(code), machine, provider, now, expires_at),
+            )
+        return EnrollmentCode(
+            code=f"{code[:4]}-{code[4:8]}-{code[8:]}",
+            machine=machine,
+            provider=provider,
+            expires_at=expires_at,
+        )
+
+    def redeem_enrollment(self, code: str) -> IssuedMachineToken | None:
+        """Exchange an unused, unexpired code for a new token, or None if it is not one.
+
+        The token is returned once and only its digest is kept. Redeeming revokes the
+        machine's previous token for that provider.
+        """
+        normalized = self.normalize_enrollment_code(code)
+        if normalized is None:
+            return None
+        with self._transaction() as connection:
+            now = self._now()
+            row = connection.execute(
+                """
+                SELECT e.machine, e.provider, e.expires_at, e.used_at, m.revoked_at
+                FROM machine_enrollments AS e JOIN machines AS m ON m.name = e.machine
+                WHERE e.code_sha256 = ?
+                """,
+                (self._secret_digest(normalized),),
+            ).fetchone()
+            if (
+                row is None
+                or row["used_at"] is not None
+                or row["revoked_at"] is not None
+                or row["expires_at"] <= now
+            ):
+                return None
+            machine = str(row["machine"])
+            provider = str(row["provider"])
+            connection.execute(
+                "UPDATE machine_enrollments SET used_at = ? WHERE code_sha256 = ?",
+                (now, self._secret_digest(normalized)),
+            )
+            connection.execute(
+                """
+                UPDATE machine_credentials SET revoked_at = ?
+                WHERE machine = ? AND provider = ? AND revoked_at IS NULL
+                """,
+                (now, machine, provider),
+            )
+            token = secrets.token_urlsafe(32)
+            connection.execute(
+                """
+                INSERT INTO machine_credentials(
+                    id, machine, provider, token_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(uuid4()), machine, provider, self._secret_digest(token), now),
+            )
+        return IssuedMachineToken(token=token, machine=machine, provider=provider)
+
+    def machine_credential(self, token: str) -> MachineCredential | None:
+        """The active credential a token belongs to, or None if it is unknown or revoked."""
+        with self._lock:
+            self._ensure_open()
+            row = self._connection.execute(
+                """
+                SELECT c.id, c.machine, c.provider, c.last_used_at
+                FROM machine_credentials AS c JOIN machines AS m ON m.name = c.machine
+                WHERE c.token_sha256 = ? AND c.revoked_at IS NULL AND m.revoked_at IS NULL
+                """,
+                (self._secret_digest(token),),
+            ).fetchone()
+        if row is None:
+            return None
+        return MachineCredential(
+            credential_id=str(row["id"]),
+            machine=str(row["machine"]),
+            provider=str(row["provider"]),
+            last_used_at=row["last_used_at"],
+        )
+
+    def touch_machine_credential(self, credential_id: str) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                "UPDATE machine_credentials SET last_used_at = ? WHERE id = ?",
+                (self._now(), credential_id),
+            )
+
+    def revoke_machine(self, machine: str) -> MachineRevocation:
+        """Revoke every credential and unused code of a machine, and cancel its open requests.
+
+        Its sessions stay, with their records, but no credential can act as them again.
+        Revoking a machine twice changes nothing the second time.
+        """
+        if machine == LOCAL_MACHINE:
+            raise MemoryAccessError(
+                "The hub's own machine uses the credential file; rotate tokens there instead"
+            )
+        with self._transaction() as connection:
+            now = self._now()
+            row = connection.execute(
+                "SELECT revoked_at FROM machines WHERE name = ?", (machine,)
+            ).fetchone()
+            if row is None:
+                raise MemoryNotFoundError(f"No machine named '{machine}'")
+            if row["revoked_at"] is not None:
+                return MachineRevocation(machine, 0, 0)
+            connection.execute(
+                "UPDATE machines SET revoked_at = ? WHERE name = ?", (now, machine)
+            )
+            revoked = connection.execute(
+                """
+                UPDATE machine_credentials SET revoked_at = ?
+                WHERE machine = ? AND revoked_at IS NULL
+                """,
+                (now, machine),
+            ).rowcount
+            connection.execute(
+                """
+                UPDATE machine_enrollments SET expires_at = ?
+                WHERE machine = ? AND used_at IS NULL AND expires_at > ?
+                """,
+                (now, machine, now),
+            )
+            self._sweep_requests(connection, now)
+            requests = connection.execute(
+                """
+                SELECT id FROM collab_requests
+                WHERE status IN ('pending', 'claimed')
+                  AND (
+                    from_session_id IN (SELECT id FROM sessions WHERE machine = ?)
+                    OR to_session_id IN (SELECT id FROM sessions WHERE machine = ?)
+                  )
+                """,
+                (machine, machine),
+            ).fetchall()
+            for request in requests:
+                connection.execute(
+                    """
+                    UPDATE collab_requests
+                    SET status = 'cancelled', claim_expires_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, request["id"]),
+                )
+                self._request_event(connection, str(request["id"]), None, "cancelled", now)
+        return MachineRevocation(machine, revoked, len(requests))
+
+    def list_machines(self) -> list[MachineInfo]:
+        """The hub's own machine first, then every added machine by name."""
+        with self._lock:
+            self._ensure_open()
+            now = self._now()
+            connection = self._connection
+
+            def session_count(machine: str) -> int:
+                return int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM sessions WHERE machine = ?", (machine,)
+                    ).fetchone()[0]
+                )
+
+            machines = [
+                MachineInfo(
+                    machine=LOCAL_MACHINE,
+                    created_at=None,
+                    revoked_at=None,
+                    providers=(),
+                    sessions=session_count(LOCAL_MACHINE),
+                    pending_enrollments=0,
+                )
+            ]
+            for row in connection.execute("SELECT * FROM machines ORDER BY name").fetchall():
+                name = str(row["name"])
+                providers = tuple(
+                    MachineProviderInfo(
+                        provider=str(credential["provider"]),
+                        created_at=str(credential["created_at"]),
+                        last_used_at=credential["last_used_at"],
+                    )
+                    for credential in connection.execute(
+                        """
+                        SELECT provider, created_at, last_used_at FROM machine_credentials
+                        WHERE machine = ? AND revoked_at IS NULL ORDER BY provider
+                        """,
+                        (name,),
+                    ).fetchall()
+                )
+                pending = int(
+                    connection.execute(
+                        """
+                        SELECT COUNT(*) FROM machine_enrollments
+                        WHERE machine = ? AND used_at IS NULL AND expires_at > ?
+                        """,
+                        (name, now),
+                    ).fetchone()[0]
+                )
+                machines.append(
+                    MachineInfo(
+                        machine=name,
+                        created_at=str(row["created_at"]),
+                        revoked_at=row["revoked_at"],
+                        providers=providers,
+                        sessions=session_count(name),
+                        pending_enrollments=pending,
+                    )
+                )
+            return machines
 
     def _write_space(
         self,
@@ -3565,3 +3969,10 @@ class MemoryDatabase:
             }
         )
         return detail
+
+
+def _validate_machine_name(machine: str) -> None:
+    if not _MACHINE_NAME.fullmatch(machine):
+        raise ValueError("Machine names must be 2-32 lowercase letters, digits, or hyphens")
+    if machine == LOCAL_MACHINE:
+        raise ValueError(f"'{LOCAL_MACHINE}' names the hub itself and cannot be added")

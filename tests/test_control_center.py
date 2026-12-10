@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -197,7 +197,9 @@ async def test_overdue_requests_read_as_expired_in_the_world(
     assert request["status"] == "expired"
 
 
-def test_v4_database_backfills_the_activity_log(tmp_path: Path) -> None:
+def test_v4_database_backfills_the_activity_log(
+    tmp_path: Path, strip_v6_schema: Callable[[sqlite3.Connection], None]
+) -> None:
     data_dir = tmp_path / "v4"
     initial = MemoryDatabase(data_dir)
     owner = initial.register_session("codex", "Owner", "owner")
@@ -210,13 +212,14 @@ def test_v4_database_backfills_the_activity_log(tmp_path: Path) -> None:
     ).fetchall():
         connection.execute(f"DROP TRIGGER {trigger}")
     connection.execute("DROP TABLE activity")
+    strip_v6_schema(connection)
     connection.execute("PRAGMA user_version = 4")
     connection.commit()
     connection.close()
 
     migrated = MemoryDatabase(data_dir)
     try:
-        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert migrated._connection.execute("PRAGMA user_version").fetchone()[0] == 6
         assert _verbs(migrated) == ["session_registered", "space_created"]
         other = migrated.register_session("claude", "Later", "later")
         rows = migrated.activity_after(0, 10)
@@ -585,7 +588,9 @@ async def test_a_search_of_a_space_the_session_cannot_read_names_no_space(
     assert space == {"id": ids["space"], "name": "Pairing", "type": "shared"}
 
 
-async def test_backfill_matches_what_the_triggers_wrote(tmp_path: Path) -> None:
+async def test_backfill_matches_what_the_triggers_wrote(
+    tmp_path: Path, strip_v6_schema: Callable[[sqlite3.Connection], None]
+) -> None:
     data_dir = tmp_path / "full"
     database = MemoryDatabase(data_dir)
     memory = MemoryService(database, FakeEmbedder())
@@ -608,6 +613,7 @@ async def test_backfill_matches_what_the_triggers_wrote(tmp_path: Path) -> None:
     ).fetchall():
         connection.execute(f"DROP TRIGGER {trigger}")
     connection.execute("DROP TABLE activity")
+    strip_v6_schema(connection)
     connection.execute("PRAGMA user_version = 4")
     connection.commit()
     connection.close()

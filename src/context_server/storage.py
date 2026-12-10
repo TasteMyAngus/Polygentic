@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
 from typing import cast
@@ -21,8 +21,13 @@ import sqlite_vec  # type: ignore[import-untyped]
 from context_server import platform_support
 from context_server.embeddings import EMBEDDING_DIMENSIONS
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _MAX_TOP_K = 50
+MAX_REQUEST_HOPS = 3
+MAX_OPEN_REQUESTS_PER_TARGET = 50
+MAX_OPEN_REQUESTS_PER_SENDER = 50
+_OPEN_REQUEST_STATUSES = ("pending", "claimed")
+_FINAL_REQUEST_STATUSES = ("completed", "declined", "cancelled", "expired")
 
 
 class MemoryStorageError(RuntimeError):
@@ -101,6 +106,55 @@ class SpaceInvitationInfo:
 class RegisteredSessionInfo:
     session_id: str
     provider: str
+
+
+@dataclass(frozen=True)
+class CollabRequestInfo:
+    request_id: str
+    space_id: str
+    space_name: str
+    from_session_id: str
+    from_provider: str
+    to_session_id: str
+    to_provider: str
+    kind: str
+    title: str
+    body: str | None
+    record_ids: tuple[str, ...] | None
+    wake: str
+    status: str
+    chain_id: str
+    hop: int
+    parent_request_id: str | None
+    invitation_id: str | None
+    created_at: str
+    updated_at: str
+    expires_at: str
+    seen_at: str | None
+    claim_expires_at: str | None
+    result_document_id: str | None
+    response_note: str | None
+
+
+@dataclass(frozen=True)
+class ResponseRecordInput:
+    """The context record that stores a completed request's answer."""
+
+    document_id: str
+    content: str
+    record_type: str
+    metadata_json: str
+    chunks: Sequence[ChunkInput]
+    vectors: Sequence[Sequence[float]]
+    embedding_model: str
+
+
+@dataclass(frozen=True)
+class InboxCount:
+    session_id: str
+    label: str
+    open_requests: int
+    answered_requests: int
 
 
 @dataclass(frozen=True)
@@ -526,9 +580,14 @@ class MemoryDatabase:
         if current_version == 1:
             self._migrate_v1_to_v2()
             self._migrate_v2_to_v3()
+            self._migrate_v3_to_v4()
             return
         if current_version == 2:
             self._migrate_v2_to_v3()
+            self._migrate_v3_to_v4()
+            return
+        if current_version == 3:
+            self._migrate_v3_to_v4()
             return
         self._connection.executescript(
             """
@@ -636,6 +695,7 @@ class MemoryDatabase:
         )
         self._migrate_v1_to_v2()
         self._migrate_v2_to_v3()
+        self._migrate_v3_to_v4()
 
     def _migrate_v1_to_v2(self) -> None:
         self._connection.executescript(
@@ -746,6 +806,76 @@ class MemoryDatabase:
                 PRIMARY KEY(provider, session_id, idempotency_key)
             );
             PRAGMA user_version = 3;
+            COMMIT;
+            """
+        )
+
+    def _migrate_v3_to_v4(self) -> None:
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE collab_requests (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL REFERENCES spaces(id),
+                from_session_id TEXT NOT NULL REFERENCES sessions(id),
+                to_session_id TEXT NOT NULL REFERENCES sessions(id),
+                invitation_id TEXT REFERENCES space_invitations(id),
+                kind TEXT NOT NULL CHECK (kind IN ('question', 'review', 'task', 'handoff')),
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                record_ids_json TEXT NOT NULL,
+                wake TEXT NOT NULL CHECK (wake IN ('none', 'if_idle', 'now')),
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending', 'claimed', 'completed', 'declined', 'cancelled', 'expired'
+                    )
+                ),
+                chain_id TEXT NOT NULL,
+                hop INTEGER NOT NULL CHECK (hop >= 0),
+                parent_request_id TEXT REFERENCES collab_requests(id),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                seen_at TEXT,
+                claim_expires_at TEXT,
+                result_document_id TEXT REFERENCES documents(id),
+                response_note TEXT,
+                response_hash TEXT,
+                sender_seen_at TEXT,
+                CHECK (from_session_id <> to_session_id)
+            );
+            CREATE INDEX collab_requests_by_target
+                ON collab_requests(to_session_id, status, created_at DESC);
+            CREATE INDEX collab_requests_by_sender
+                ON collab_requests(from_session_id, status, created_at DESC);
+            CREATE INDEX collab_requests_by_chain
+                ON collab_requests(chain_id, hop);
+
+            CREATE TABLE collab_request_events (
+                id INTEGER PRIMARY KEY,
+                request_id TEXT NOT NULL REFERENCES collab_requests(id),
+                actor_session_id TEXT REFERENCES sessions(id),
+                event TEXT NOT NULL CHECK (
+                    event IN (
+                        'created', 'seen', 'claimed', 'released', 'completed',
+                        'declined', 'cancelled', 'expired'
+                    )
+                ),
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX collab_request_events_by_request
+                ON collab_request_events(request_id, id);
+
+            CREATE TABLE collab_request_creations (
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                idempotency_key TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                request_id TEXT NOT NULL REFERENCES collab_requests(id),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(provider, session_id, idempotency_key)
+            );
+            PRAGMA user_version = 4;
             COMMIT;
             """
         )
@@ -1108,36 +1238,8 @@ class MemoryDatabase:
             ).fetchone()
             if member is not None:
                 raise MemoryConflictError("Session is already a space member")
-            existing = connection.execute(
-                """
-                SELECT * FROM space_invitations
-                WHERE space_id = ? AND invited_session_id = ? AND status = 'pending'
-                """,
-                (space_id, target_session_id),
-            ).fetchone()
-            if existing is not None:
-                return self._invitation_info(
-                    self._join_invitation_space(connection, existing)
-                )
-
-            invitation_id = str(uuid4())
-            now = self._now()
-            connection.execute(
-                """
-                INSERT INTO space_invitations(
-                    id, space_id, invited_session_id, invited_by_session_id,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
-                """,
-                (invitation_id, space_id, target_session_id, session_id, now, now),
-            )
-            connection.execute(
-                """
-                INSERT INTO space_membership_events(
-                    space_id, subject_session_id, actor_session_id, event, created_at
-                ) VALUES (?, ?, ?, 'invited', ?)
-                """,
-                (space_id, target_session_id, session_id, now),
+            invitation_id = self._pending_invitation(
+                connection, space_id, target_session_id, session_id, self._now()
             )
             row = connection.execute(
                 "SELECT * FROM space_invitations WHERE id = ?", (invitation_id,)
@@ -1145,6 +1247,44 @@ class MemoryDatabase:
             if row is None:
                 raise MemoryStorageError("Created invitation could not be read")
             return self._invitation_info(self._join_invitation_space(connection, row))
+
+    @staticmethod
+    def _pending_invitation(
+        connection: sqlite3.Connection,
+        space_id: str,
+        target_session_id: str,
+        inviter_session_id: str,
+        now: str,
+    ) -> str:
+        """Return the target's pending invitation to a space, creating it if needed."""
+        existing = connection.execute(
+            """
+            SELECT id FROM space_invitations
+            WHERE space_id = ? AND invited_session_id = ? AND status = 'pending'
+            """,
+            (space_id, target_session_id),
+        ).fetchone()
+        if existing is not None:
+            return str(existing["id"])
+        invitation_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO space_invitations(
+                id, space_id, invited_session_id, invited_by_session_id,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (invitation_id, space_id, target_session_id, inviter_session_id, now, now),
+        )
+        connection.execute(
+            """
+            INSERT INTO space_membership_events(
+                space_id, subject_session_id, actor_session_id, event, created_at
+            ) VALUES (?, ?, ?, 'invited', ?)
+            """,
+            (space_id, target_session_id, inviter_session_id, now),
+        )
+        return invitation_id
 
     @staticmethod
     def _join_invitation_space(
@@ -1381,6 +1521,580 @@ class MemoryDatabase:
                 (space_id, session_id, session_id, now),
             )
             return now
+
+    # Collaboration requests -------------------------------------------------
+
+    _REQUEST_SELECT = """
+        SELECT r.*, s.name AS space_name, fs.provider AS from_provider,
+               ts.provider AS to_provider
+        FROM collab_requests AS r
+        JOIN spaces AS s ON s.id = r.space_id
+        JOIN sessions AS fs ON fs.id = r.from_session_id
+        JOIN sessions AS ts ON ts.id = r.to_session_id
+    """
+
+    @staticmethod
+    def _timestamp_after(seconds: int) -> str:
+        return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat(
+            timespec="microseconds"
+        )
+
+    @staticmethod
+    def _request_event(
+        connection: sqlite3.Connection,
+        request_id: str,
+        actor_session_id: str | None,
+        event: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO collab_request_events(request_id, actor_session_id, event, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (request_id, actor_session_id, event, now),
+        )
+
+    def _sweep_requests(self, connection: sqlite3.Connection, now: str) -> None:
+        """Expire overdue requests and release lapsed claims before serving a request call."""
+        expired = connection.execute(
+            """
+            SELECT id FROM collab_requests
+            WHERE status IN ('pending', 'claimed') AND expires_at <= ?
+            """,
+            (now,),
+        ).fetchall()
+        for row in expired:
+            connection.execute(
+                """
+                UPDATE collab_requests
+                SET status = 'expired', claim_expires_at = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, row["id"]),
+            )
+            self._request_event(connection, str(row["id"]), None, "expired", now)
+        released = connection.execute(
+            """
+            SELECT id FROM collab_requests
+            WHERE status = 'claimed' AND claim_expires_at <= ?
+            """,
+            (now,),
+        ).fetchall()
+        for row in released:
+            connection.execute(
+                """
+                UPDATE collab_requests
+                SET status = 'pending', claim_expires_at = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, row["id"]),
+            )
+            self._request_event(connection, str(row["id"]), None, "released", now)
+
+    @staticmethod
+    def _is_space_member(
+        connection: sqlite3.Connection, space_id: str, session_id: str
+    ) -> bool:
+        row = connection.execute(
+            """
+            SELECT 1 FROM spaces AS s
+            JOIN space_memberships AS m ON m.space_id = s.id AND m.session_id = ?
+            WHERE s.id = ? AND s.archived_at IS NULL
+              AND s.space_type IN ('project', 'shared')
+            """,
+            (session_id, space_id),
+        ).fetchone()
+        return row is not None
+
+    def _read_request(
+        self,
+        connection: sqlite3.Connection,
+        request_id: str,
+        *,
+        include_body: bool,
+    ) -> CollabRequestInfo:
+        row = connection.execute(
+            self._REQUEST_SELECT + " WHERE r.id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            raise MemoryStorageError("Collaboration request could not be read")
+        return self._request_info(row, include_body=include_body)
+
+    @staticmethod
+    def _request_info(row: sqlite3.Row, *, include_body: bool) -> CollabRequestInfo:
+        return CollabRequestInfo(
+            request_id=str(row["id"]),
+            space_id=str(row["space_id"]),
+            space_name=str(row["space_name"]),
+            from_session_id=str(row["from_session_id"]),
+            from_provider=str(row["from_provider"]),
+            to_session_id=str(row["to_session_id"]),
+            to_provider=str(row["to_provider"]),
+            kind=str(row["kind"]),
+            title=str(row["title"]),
+            body=str(row["body"]) if include_body else None,
+            record_ids=(
+                tuple(json.loads(row["record_ids_json"])) if include_body else None
+            ),
+            wake=str(row["wake"]),
+            status=str(row["status"]),
+            chain_id=str(row["chain_id"]),
+            hop=int(row["hop"]),
+            parent_request_id=row["parent_request_id"],
+            invitation_id=row["invitation_id"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            expires_at=str(row["expires_at"]),
+            seen_at=row["seen_at"],
+            claim_expires_at=row["claim_expires_at"],
+            result_document_id=row["result_document_id"],
+            response_note=row["response_note"],
+        )
+
+    def _participant_request(
+        self, connection: sqlite3.Connection, request_id: str, session_id: str
+    ) -> sqlite3.Row:
+        row = connection.execute(
+            """
+            SELECT * FROM collab_requests
+            WHERE id = ? AND (from_session_id = ? OR to_session_id = ?)
+            """,
+            (request_id, session_id, session_id),
+        ).fetchone()
+        if row is None:
+            raise MemoryNotFoundError("Collaboration request not found")
+        return cast(sqlite3.Row, row)
+
+    def create_request(
+        self,
+        *,
+        provider: str,
+        session_id: str,
+        space_id: str,
+        target_session_id: str,
+        kind: str,
+        title: str,
+        body: str,
+        record_ids: Sequence[str],
+        wake: str,
+        expires_in_seconds: int,
+        invite: bool,
+        parent_request_id: str | None,
+        idempotency_key: str,
+        payload_hash: str,
+    ) -> CollabRequestInfo:
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            replay = connection.execute(
+                """
+                SELECT payload_hash, request_id FROM collab_request_creations
+                WHERE provider = ? AND session_id = ? AND idempotency_key = ?
+                """,
+                (provider, session_id, idempotency_key),
+            ).fetchone()
+            if replay is not None:
+                if replay["payload_hash"] != payload_hash:
+                    raise MemoryConflictError(
+                        "Request idempotency key was reused with a different request"
+                    )
+                return self._read_request(
+                    connection, str(replay["request_id"]), include_body=True
+                )
+            now = self._now()
+            self._sweep_requests(connection, now)
+            if not self._is_space_member(connection, space_id, session_id):
+                raise MemoryNotFoundError("Shared space not found")
+            space = connection.execute(
+                "SELECT owner_session_id FROM spaces WHERE id = ?", (space_id,)
+            ).fetchone()
+            target = connection.execute(
+                "SELECT id FROM sessions WHERE id = ?", (target_session_id,)
+            ).fetchone()
+            if space is None or target is None:
+                raise MemoryNotFoundError("Request target session not found")
+            unique_record_ids = sorted(set(record_ids))
+            if unique_record_ids:
+                placeholders = ",".join("?" for _ in unique_record_ids)
+                linked = connection.execute(
+                    f"""
+                    SELECT COUNT(*) FROM documents
+                    WHERE space_id = ? AND status = 'active' AND id IN ({placeholders})
+                    """,
+                    (space_id, *unique_record_ids),
+                ).fetchone()[0]
+                if linked != len(unique_record_ids):
+                    raise MemoryNotFoundError("Linked context record not found in this space")
+
+            invitation_id: str | None = None
+            if not self._is_space_member(connection, space_id, target_session_id):
+                if not invite:
+                    raise MemoryAccessError(
+                        "Target session is not a member of this space; the space owner "
+                        "can send the request with invite=true"
+                    )
+                if space["owner_session_id"] != session_id:
+                    raise MemoryAccessError("Only the space owner can invite with a request")
+                invitation_id = self._pending_invitation(
+                    connection, space_id, target_session_id, session_id, now
+                )
+
+            chain_id = str(uuid4())
+            hop = 0
+            if parent_request_id is not None:
+                parent = connection.execute(
+                    """
+                    SELECT chain_id, hop FROM collab_requests
+                    WHERE id = ? AND (from_session_id = ? OR to_session_id = ?)
+                    """,
+                    (parent_request_id, session_id, session_id),
+                ).fetchone()
+                if parent is None:
+                    raise MemoryNotFoundError("Parent collaboration request not found")
+                chain_id = str(parent["chain_id"])
+                hop = int(parent["hop"]) + 1
+                if hop > MAX_REQUEST_HOPS:
+                    raise MemoryConflictError(
+                        f"Request chain depth limit of {MAX_REQUEST_HOPS} follow-ups reached; "
+                        "ask the user before continuing"
+                    )
+
+            open_for_target = connection.execute(
+                """
+                SELECT COUNT(*) FROM collab_requests
+                WHERE to_session_id = ? AND status IN ('pending', 'claimed')
+                """,
+                (target_session_id,),
+            ).fetchone()[0]
+            if open_for_target >= MAX_OPEN_REQUESTS_PER_TARGET:
+                raise MemoryConflictError("Target session has too many open requests")
+            open_from_sender = connection.execute(
+                """
+                SELECT COUNT(*) FROM collab_requests
+                WHERE from_session_id = ? AND status IN ('pending', 'claimed')
+                """,
+                (session_id,),
+            ).fetchone()[0]
+            if open_from_sender >= MAX_OPEN_REQUESTS_PER_SENDER:
+                raise MemoryConflictError("This session has too many open requests")
+            duplicate = connection.execute(
+                """
+                SELECT 1 FROM collab_requests
+                WHERE from_session_id = ? AND to_session_id = ? AND space_id = ?
+                  AND title = ? AND body = ? AND status IN ('pending', 'claimed')
+                """,
+                (session_id, target_session_id, space_id, title, body),
+            ).fetchone()
+            if duplicate is not None:
+                raise MemoryConflictError("An identical request is already open")
+
+            request_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO collab_requests(
+                    id, space_id, from_session_id, to_session_id, invitation_id, kind,
+                    title, body, record_ids_json, wake, status, chain_id, hop,
+                    parent_request_id, created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id,
+                    space_id,
+                    session_id,
+                    target_session_id,
+                    invitation_id,
+                    kind,
+                    title,
+                    body,
+                    json.dumps(unique_record_ids),
+                    wake,
+                    chain_id,
+                    hop,
+                    parent_request_id,
+                    now,
+                    now,
+                    self._timestamp_after(expires_in_seconds),
+                ),
+            )
+            self._request_event(connection, request_id, session_id, "created", now)
+            connection.execute(
+                """
+                INSERT INTO collab_request_creations(
+                    provider, session_id, idempotency_key, payload_hash, request_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (provider, session_id, idempotency_key, payload_hash, request_id, now),
+            )
+            return self._read_request(connection, request_id, include_body=True)
+
+    def list_requests(
+        self,
+        provider: str,
+        session_id: str,
+        box: str,
+        statuses: Sequence[str],
+        limit: int,
+    ) -> list[CollabRequestInfo]:
+        if box not in {"inbox", "outbox"}:
+            raise ValueError("box must be inbox or outbox")
+        column = "to_session_id" if box == "inbox" else "from_session_id"
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            self._sweep_requests(connection, self._now())
+            parameters: list[object] = [session_id]
+            status_filter = ""
+            if statuses:
+                status_filter = f" AND r.status IN ({','.join('?' for _ in statuses)})"
+                parameters.extend(statuses)
+            parameters.append(limit)
+            rows = connection.execute(
+                self._REQUEST_SELECT
+                + f" WHERE r.{column} = ?{status_filter} ORDER BY r.created_at DESC, r.id LIMIT ?",
+                parameters,
+            ).fetchall()
+            return [self._request_info(row, include_body=False) for row in rows]
+
+    def get_request(
+        self, provider: str, session_id: str, request_id: str
+    ) -> CollabRequestInfo:
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            now = self._now()
+            self._sweep_requests(connection, now)
+            row = self._participant_request(connection, request_id, session_id)
+            if row["from_session_id"] == session_id:
+                if row["status"] in _FINAL_REQUEST_STATUSES and row["sender_seen_at"] is None:
+                    connection.execute(
+                        "UPDATE collab_requests SET sender_seen_at = ? WHERE id = ?",
+                        (now, request_id),
+                    )
+                return self._read_request(connection, request_id, include_body=True)
+            member = self._is_space_member(connection, str(row["space_id"]), session_id)
+            if member and row["seen_at"] is None:
+                connection.execute(
+                    "UPDATE collab_requests SET seen_at = ? WHERE id = ?", (now, request_id)
+                )
+                self._request_event(connection, request_id, session_id, "seen", now)
+            return self._read_request(connection, request_id, include_body=member)
+
+    def claim_request(
+        self, provider: str, session_id: str, request_id: str, lease_seconds: int
+    ) -> CollabRequestInfo:
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            now = self._now()
+            self._sweep_requests(connection, now)
+            row = self._participant_request(connection, request_id, session_id)
+            if row["to_session_id"] != session_id:
+                raise MemoryAccessError("Only the request's target session can claim it")
+            if not self._is_space_member(connection, str(row["space_id"]), session_id):
+                raise MemoryAccessError("Accept the space invitation before claiming the request")
+            if row["status"] not in _OPEN_REQUEST_STATUSES:
+                raise MemoryConflictError(f"Request is already {row['status']}")
+            connection.execute(
+                """
+                UPDATE collab_requests
+                SET status = 'claimed', claim_expires_at = ?, updated_at = ?,
+                    seen_at = COALESCE(seen_at, ?)
+                WHERE id = ?
+                """,
+                (self._timestamp_after(lease_seconds), now, now, request_id),
+            )
+            self._request_event(connection, request_id, session_id, "claimed", now)
+            return self._read_request(connection, request_id, include_body=True)
+
+    def prepare_response(
+        self, provider: str, session_id: str, request_id: str, response_hash: str
+    ) -> CollabRequestInfo | None:
+        """Check that a response may be written; return the request if it is a replay."""
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            self._sweep_requests(connection, self._now())
+            row = self._responding_request(connection, request_id, session_id, response_hash)
+            if row is None:
+                return self._read_request(connection, request_id, include_body=True)
+            return None
+
+    def _responding_request(
+        self,
+        connection: sqlite3.Connection,
+        request_id: str,
+        session_id: str,
+        response_hash: str,
+    ) -> sqlite3.Row | None:
+        """Return the open request, or None when this exact response was already recorded."""
+        row = self._participant_request(connection, request_id, session_id)
+        if row["to_session_id"] != session_id:
+            raise MemoryAccessError("Only the request's target session can respond to it")
+        if row["status"] in {"completed", "declined"}:
+            if row["response_hash"] == response_hash:
+                return None
+            raise MemoryConflictError(f"Request was already {row['status']}")
+        if row["status"] not in _OPEN_REQUEST_STATUSES:
+            raise MemoryConflictError(f"Request is already {row['status']}")
+        if not self._is_space_member(connection, str(row["space_id"]), session_id):
+            raise MemoryAccessError("Accept the space invitation before responding")
+        return row
+
+    def respond_to_request(
+        self,
+        *,
+        provider: str,
+        session_id: str,
+        request_id: str,
+        outcome: str,
+        response_hash: str,
+        response_note: str | None,
+        record: ResponseRecordInput | None,
+    ) -> CollabRequestInfo:
+        """Complete or decline a request; a completion stores its answer as a context record."""
+        if outcome not in {"completed", "declined"}:
+            raise ValueError("outcome must be completed or declined")
+        if (outcome == "completed") != (record is not None):
+            raise ValueError("A completion needs a record and a decline must not have one")
+        with self._transaction() as connection:
+            session = self._get_session(connection, provider, session_id)
+            now = self._now()
+            self._sweep_requests(connection, now)
+            row = self._responding_request(connection, request_id, session_id, response_hash)
+            if row is None:
+                return self._read_request(connection, request_id, include_body=True)
+            result_document_id: str | None = None
+            if record is not None:
+                space_id = self._write_space(
+                    connection, provider, session, str(row["space_id"])
+                )
+                connection.execute(
+                    "INSERT INTO documents(id, space_id, current_revision, status, created_at, "
+                    "updated_at) VALUES (?, ?, 1, 'active', ?, ?)",
+                    (record.document_id, space_id, now, now),
+                )
+                self._insert_revision(
+                    connection,
+                    document_id=record.document_id,
+                    revision=1,
+                    title=f"Response: {row['title']}"[:256],
+                    content=record.content,
+                    record_type=record.record_type,
+                    metadata_json=record.metadata_json,
+                    source_ref=f"polygentic:request:{request_id}",
+                    provider=provider,
+                    session_id=session_id,
+                    task_id=None,
+                    chunks=record.chunks,
+                    vectors=record.vectors,
+                    embedding_model=record.embedding_model,
+                    created_at=now,
+                )
+                result_document_id = record.document_id
+            connection.execute(
+                """
+                UPDATE collab_requests
+                SET status = ?, claim_expires_at = NULL, updated_at = ?,
+                    result_document_id = ?, response_note = ?, response_hash = ?,
+                    seen_at = COALESCE(seen_at, ?)
+                WHERE id = ?
+                """,
+                (
+                    outcome,
+                    now,
+                    result_document_id,
+                    response_note,
+                    response_hash,
+                    now,
+                    request_id,
+                ),
+            )
+            self._request_event(connection, request_id, session_id, outcome, now)
+            return self._read_request(connection, request_id, include_body=True)
+
+    def cancel_request(
+        self, provider: str, session_id: str, request_id: str
+    ) -> CollabRequestInfo:
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            now = self._now()
+            self._sweep_requests(connection, now)
+            row = self._participant_request(connection, request_id, session_id)
+            if row["from_session_id"] != session_id:
+                raise MemoryAccessError("Only the request's sender can cancel it")
+            if row["status"] in _OPEN_REQUEST_STATUSES:
+                connection.execute(
+                    """
+                    UPDATE collab_requests
+                    SET status = 'cancelled', claim_expires_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, request_id),
+                )
+                self._request_event(connection, request_id, session_id, "cancelled", now)
+            elif row["status"] != "cancelled":
+                raise MemoryConflictError(f"Request is already {row['status']}")
+            return self._read_request(connection, request_id, include_body=True)
+
+    def request_digest(
+        self, provider: str, session_id: str, limit: int
+    ) -> tuple[list[CollabRequestInfo], int, list[CollabRequestInfo], int]:
+        """Open inbox requests and answered outbox requests the sender has not yet read."""
+        with self._transaction() as connection:
+            self._get_session(connection, provider, session_id)
+            self._sweep_requests(connection, self._now())
+            open_where = " WHERE r.to_session_id = ? AND r.status IN ('pending', 'claimed')"
+            answered_where = (
+                " WHERE r.from_session_id = ? AND r.status IN ('completed', 'declined')"
+                " AND r.sender_seen_at IS NULL"
+            )
+            inbox = connection.execute(
+                self._REQUEST_SELECT + open_where + " ORDER BY r.created_at, r.id LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+            inbox_total = connection.execute(
+                "SELECT COUNT(*) FROM collab_requests AS r" + open_where, (session_id,)
+            ).fetchone()[0]
+            answered = connection.execute(
+                self._REQUEST_SELECT + answered_where + " ORDER BY r.updated_at, r.id LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+            answered_total = connection.execute(
+                "SELECT COUNT(*) FROM collab_requests AS r" + answered_where, (session_id,)
+            ).fetchone()[0]
+            return (
+                [self._request_info(row, include_body=False) for row in inbox],
+                int(inbox_total),
+                [self._request_info(row, include_body=False) for row in answered],
+                int(answered_total),
+            )
+
+    def inbox_counts(self, provider: str) -> list[InboxCount]:
+        """Per-session counts of open and newly answered requests for one provider."""
+        with self._transaction() as connection:
+            self._sweep_requests(connection, self._now())
+            rows = connection.execute(
+                """
+                SELECT s.id, s.label,
+                    (SELECT COUNT(*) FROM collab_requests AS r
+                     WHERE r.to_session_id = s.id AND r.status IN ('pending', 'claimed'))
+                        AS open_requests,
+                    (SELECT COUNT(*) FROM collab_requests AS r
+                     WHERE r.from_session_id = s.id
+                       AND r.status IN ('completed', 'declined')
+                       AND r.sender_seen_at IS NULL) AS answered_requests
+                FROM sessions AS s
+                WHERE s.provider = ?
+                ORDER BY s.last_seen_at DESC, s.id
+                """,
+                (provider,),
+            ).fetchall()
+            return [
+                InboxCount(
+                    session_id=str(row["id"]),
+                    label=str(row["label"]),
+                    open_requests=int(row["open_requests"]),
+                    answered_requests=int(row["answered_requests"]),
+                )
+                for row in rows
+                if row["open_requests"] or row["answered_requests"]
+            ]
 
     def _write_space(
         self,

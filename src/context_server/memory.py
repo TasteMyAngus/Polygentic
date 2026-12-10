@@ -14,8 +14,10 @@ from context_server.embeddings import Embedder
 from context_server.storage import (
     CheckpointSnapshot,
     ChunkInput,
+    CollabRequestInfo,
     MemoryDatabase,
     RecordSnapshot,
+    ResponseRecordInput,
     SearchCandidate,
     SessionInfo,
     SpaceInfo,
@@ -38,6 +40,12 @@ type SearchMode = Literal["hybrid", "keyword", "semantic"]
 type SharedSpaceKind = Literal["project", "shared"]
 type MetadataValue = str | int | float | bool | None
 type Metadata = dict[str, MetadataValue]
+type RequestKind = Literal["question", "review", "task", "handoff"]
+type WakePolicy = Literal["none", "if_idle", "now"]
+type RequestStatus = Literal["pending", "claimed", "completed", "declined", "cancelled", "expired"]
+type RequestBox = Literal["inbox", "outbox"]
+type ResponseOutcome = Literal["completed", "declined"]
+type ResponseRecordType = Literal["finding", "handoff", "decision", "note"]
 
 MAX_RECORD_BYTES = 256 * 1024
 MAX_METADATA_BYTES = 16 * 1024
@@ -56,6 +64,17 @@ MAX_CONTEXT_PAGE_CHARACTERS = 32_000
 CHUNK_CHARACTERS = 1200
 CHUNK_OVERLAP_CHARACTERS = 120
 MAX_CHUNKS_PER_RECORD = 256
+MAX_REQUEST_BODY_BYTES = 32 * 1024
+MAX_LINKED_RECORDS = 20
+MAX_RESPONSE_NOTE_CHARACTERS = 4000
+DEFAULT_REQUEST_EXPIRY_MINUTES = 7 * 24 * 60
+MIN_REQUEST_EXPIRY_MINUTES = 5
+MAX_REQUEST_EXPIRY_MINUTES = 30 * 24 * 60
+DEFAULT_CLAIM_MINUTES = 30
+MAX_CLAIM_MINUTES = 240
+DEFAULT_REQUEST_LIST_LIMIT = 20
+MAX_REQUEST_LIST_LIMIT = 100
+REQUEST_DIGEST_LIMIT = 10
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _QUERY_TERM = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
 
@@ -177,6 +196,56 @@ class AssembledCheckpoint(BaseModel):
     truncated: bool
 
 
+class CollabRequestResult(BaseModel):
+    request_id: str
+    space_id: str
+    space_name: str
+    from_session_id: str
+    from_provider: str
+    to_session_id: str
+    to_provider: str
+    kind: RequestKind
+    title: str
+    body: str | None
+    record_ids: list[str] | None
+    body_available: bool
+    wake: WakePolicy
+    status: RequestStatus
+    chain_id: str
+    hop: int
+    parent_request_id: str | None
+    invitation_id: str | None
+    created_at: str
+    updated_at: str
+    expires_at: str
+    seen_at: str | None
+    claim_expires_at: str | None
+    result_document_id: str | None
+    response_note: str | None
+
+
+class RequestDigest(BaseModel):
+    open_requests: list[CollabRequestResult]
+    open_request_count: int
+    answered_requests: list[CollabRequestResult]
+    answered_request_count: int
+
+
+class InboxSummaryEntry(BaseModel):
+    session_id: str
+    label: str
+    open_requests: int
+    answered_requests: int
+
+
+class CollaborationSetup(BaseModel):
+    session: SessionResult
+    spaces: list[SpaceResult]
+    pending_invitations: list[SpaceInvitationResult]
+    requests: RequestDigest
+    next_steps: list[str]
+
+
 class ContextAssembly(BaseModel):
     session_id: str
     task_id: str
@@ -185,6 +254,7 @@ class ContextAssembly(BaseModel):
     evidence: list[SearchHit]
     truncated: bool
     total_characters: int
+    requests: RequestDigest
 
 
 class MemoryService:
@@ -656,7 +726,251 @@ class MemoryService:
             top_k=10,
             record_types=["decision", "constraint", "finding", "unresolved", "lesson"],
         )
-        return _assemble_context(session_id, task_id, checkpoint, evidence_response, max_chars)
+        requests = await self._request_digest(provider, session_id)
+        return _assemble_context(
+            session_id, task_id, checkpoint, evidence_response, max_chars, requests
+        )
+
+    async def _request_digest(self, provider: str, session_id: str) -> RequestDigest:
+        inbox, inbox_total, answered, answered_total = await asyncio.to_thread(
+            self._database.request_digest, provider, session_id, REQUEST_DIGEST_LIMIT
+        )
+        return RequestDigest(
+            open_requests=[_request_result(request) for request in inbox],
+            open_request_count=inbox_total,
+            answered_requests=[_request_result(request) for request in answered],
+            answered_request_count=answered_total,
+        )
+
+    async def request_collaboration(
+        self,
+        *,
+        provider: str,
+        session_id: str,
+        space_id: str,
+        target_session_id: str,
+        kind: RequestKind,
+        title: str,
+        body: str,
+        idempotency_key: str,
+        record_ids: list[str] | None = None,
+        wake: WakePolicy = "if_idle",
+        expires_in_minutes: int = DEFAULT_REQUEST_EXPIRY_MINUTES,
+        invite: bool = False,
+        parent_request_id: str | None = None,
+    ) -> CollabRequestResult:
+        _validate_identifier(session_id, "session ID")
+        _validate_identifier(space_id, "space ID")
+        _validate_identifier(target_session_id, "target session ID")
+        _validate_identifier(idempotency_key, "idempotency key")
+        if parent_request_id is not None:
+            _validate_identifier(parent_request_id, "parent request ID")
+        if target_session_id == session_id:
+            raise ValueError("A session cannot send a collaboration request to itself")
+        if kind not in {"question", "review", "task", "handoff"}:
+            raise ValueError("kind must be question, review, task, or handoff")
+        if wake not in {"none", "if_idle", "now"}:
+            raise ValueError("wake must be none, if_idle, or now")
+        _validate_bounded_text(title, MAX_TITLE_CHARACTERS, "title")
+        _validate_request_body(body)
+        linked = list(record_ids or [])
+        if len(linked) > MAX_LINKED_RECORDS:
+            raise ValueError(f"record_ids accepts at most {MAX_LINKED_RECORDS} records")
+        for record_id in linked:
+            _validate_identifier(record_id, "record ID")
+        if not MIN_REQUEST_EXPIRY_MINUTES <= expires_in_minutes <= MAX_REQUEST_EXPIRY_MINUTES:
+            raise ValueError(
+                f"expires_in_minutes must be between {MIN_REQUEST_EXPIRY_MINUTES} and "
+                f"{MAX_REQUEST_EXPIRY_MINUTES}"
+            )
+        payload_hash = _payload_hash(
+            {
+                "operation": "request_collaboration",
+                "session_id": session_id,
+                "space_id": space_id,
+                "target_session_id": target_session_id,
+                "kind": kind,
+                "title": title,
+                "body": body,
+                "record_ids": sorted(set(linked)),
+                "wake": wake,
+                "expires_in_minutes": expires_in_minutes,
+                "invite": invite,
+                "parent_request_id": parent_request_id,
+            }
+        )
+        request = await asyncio.to_thread(
+            lambda: self._database.create_request(
+                provider=provider,
+                session_id=session_id,
+                space_id=space_id,
+                target_session_id=target_session_id,
+                kind=kind,
+                title=title,
+                body=body,
+                record_ids=linked,
+                wake=wake,
+                expires_in_seconds=expires_in_minutes * 60,
+                invite=invite,
+                parent_request_id=parent_request_id,
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+            )
+        )
+        return _request_result(request)
+
+    async def list_requests(
+        self,
+        provider: str,
+        session_id: str,
+        box: RequestBox = "inbox",
+        statuses: list[RequestStatus] | None = None,
+        limit: int = DEFAULT_REQUEST_LIST_LIMIT,
+    ) -> list[CollabRequestResult]:
+        _validate_identifier(session_id, "session ID")
+        if box not in {"inbox", "outbox"}:
+            raise ValueError("box must be inbox or outbox")
+        allowed = {"pending", "claimed", "completed", "declined", "cancelled", "expired"}
+        selected = sorted(set(statuses or []))
+        if not set(selected) <= allowed:
+            raise ValueError("statuses contains an unsupported request status")
+        if not 1 <= limit <= MAX_REQUEST_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_REQUEST_LIST_LIMIT}")
+        requests = await asyncio.to_thread(
+            self._database.list_requests, provider, session_id, box, selected, limit
+        )
+        return [_request_result(request) for request in requests]
+
+    async def get_request(
+        self, provider: str, session_id: str, request_id: str
+    ) -> CollabRequestResult:
+        _validate_identifier(session_id, "session ID")
+        _validate_identifier(request_id, "request ID")
+        request = await asyncio.to_thread(
+            self._database.get_request, provider, session_id, request_id
+        )
+        return _request_result(request)
+
+    async def claim_request(
+        self,
+        provider: str,
+        session_id: str,
+        request_id: str,
+        lease_minutes: int = DEFAULT_CLAIM_MINUTES,
+    ) -> CollabRequestResult:
+        _validate_identifier(session_id, "session ID")
+        _validate_identifier(request_id, "request ID")
+        if not 1 <= lease_minutes <= MAX_CLAIM_MINUTES:
+            raise ValueError(f"lease_minutes must be between 1 and {MAX_CLAIM_MINUTES}")
+        request = await asyncio.to_thread(
+            self._database.claim_request, provider, session_id, request_id, lease_minutes * 60
+        )
+        return _request_result(request)
+
+    async def respond_to_request(
+        self,
+        *,
+        provider: str,
+        session_id: str,
+        request_id: str,
+        outcome: ResponseOutcome,
+        response: str | None = None,
+        record_type: ResponseRecordType = "handoff",
+    ) -> CollabRequestResult:
+        _validate_identifier(session_id, "session ID")
+        _validate_identifier(request_id, "request ID")
+        if outcome == "completed":
+            if response is None:
+                raise ValueError("A completed request needs a response")
+            _validate_content(response)
+            if record_type not in {"finding", "handoff", "decision", "note"}:
+                raise ValueError("record_type must be finding, handoff, decision, or note")
+        elif outcome == "declined":
+            if response is not None:
+                _validate_bounded_text(response, MAX_RESPONSE_NOTE_CHARACTERS, "response")
+        else:
+            raise ValueError("outcome must be completed or declined")
+        response_hash = _payload_hash(
+            {
+                "operation": "respond_to_request",
+                "outcome": outcome,
+                "response": response,
+                "record_type": record_type if outcome == "completed" else None,
+            }
+        )
+        replay = await asyncio.to_thread(
+            self._database.prepare_response, provider, session_id, request_id, response_hash
+        )
+        if replay is not None:
+            return _request_result(replay)
+        record: ResponseRecordInput | None = None
+        if outcome == "completed":
+            assert response is not None
+            chunks = _chunk_content(response)
+            vectors = await self._embedder.embed([chunk.text for chunk in chunks])
+            record = ResponseRecordInput(
+                document_id=str(uuid4()),
+                content=response,
+                record_type=record_type,
+                metadata_json=_encode_metadata({"collab_request_id": request_id}),
+                chunks=chunks,
+                vectors=vectors,
+                embedding_model=self._embedding_model,
+            )
+        request = await asyncio.to_thread(
+            lambda: self._database.respond_to_request(
+                provider=provider,
+                session_id=session_id,
+                request_id=request_id,
+                outcome=outcome,
+                response_hash=response_hash,
+                response_note=response if outcome == "declined" else None,
+                record=record,
+            )
+        )
+        return _request_result(request)
+
+    async def cancel_request(
+        self, provider: str, session_id: str, request_id: str
+    ) -> CollabRequestResult:
+        _validate_identifier(session_id, "session ID")
+        _validate_identifier(request_id, "request ID")
+        request = await asyncio.to_thread(
+            self._database.cancel_request, provider, session_id, request_id
+        )
+        return _request_result(request)
+
+    async def inbox_summary(self, provider: str) -> list[InboxSummaryEntry]:
+        counts = await asyncio.to_thread(self._database.inbox_counts, provider)
+        return [
+            InboxSummaryEntry(
+                session_id=count.session_id,
+                label=count.label,
+                open_requests=count.open_requests,
+                answered_requests=count.answered_requests,
+            )
+            for count in counts
+        ]
+
+    async def get_collaboration_setup(
+        self, provider: str, session_id: str
+    ) -> CollaborationSetup:
+        _validate_identifier(session_id, "session ID")
+        session = await self.resume_session(provider, session_id)
+        spaces = await self.list_spaces(provider, session_id)
+        invitations = [
+            invitation
+            for invitation in await self.list_invitations(provider, session_id)
+            if invitation.status == "pending" and invitation.invited_session_id == session_id
+        ]
+        requests = await self._request_digest(provider, session_id)
+        return CollaborationSetup(
+            session=session,
+            spaces=spaces,
+            pending_invitations=invitations,
+            requests=requests,
+            next_steps=_collaboration_next_steps(spaces, invitations, requests),
+        )
 
 
 def _session_result(session: SessionInfo) -> SessionResult:
@@ -704,6 +1018,70 @@ def _invitation_result(invitation: SpaceInvitationInfo) -> SpaceInvitationResult
     )
 
 
+def _request_result(request: CollabRequestInfo) -> CollabRequestResult:
+    return CollabRequestResult(
+        request_id=request.request_id,
+        space_id=request.space_id,
+        space_name=request.space_name,
+        from_session_id=request.from_session_id,
+        from_provider=request.from_provider,
+        to_session_id=request.to_session_id,
+        to_provider=request.to_provider,
+        kind=request.kind,  # type: ignore[arg-type]
+        title=request.title,
+        body=request.body,
+        record_ids=list(request.record_ids) if request.record_ids is not None else None,
+        body_available=request.body is not None,
+        wake=request.wake,  # type: ignore[arg-type]
+        status=request.status,  # type: ignore[arg-type]
+        chain_id=request.chain_id,
+        hop=request.hop,
+        parent_request_id=request.parent_request_id,
+        invitation_id=request.invitation_id,
+        created_at=request.created_at,
+        updated_at=request.updated_at,
+        expires_at=request.expires_at,
+        seen_at=request.seen_at,
+        claim_expires_at=request.claim_expires_at,
+        result_document_id=request.result_document_id,
+        response_note=request.response_note,
+    )
+
+
+def _collaboration_next_steps(
+    spaces: list[SpaceResult],
+    invitations: list[SpaceInvitationResult],
+    requests: RequestDigest,
+) -> list[str]:
+    steps: list[str] = []
+    if invitations:
+        steps.append(
+            f"Call accept_invitation for the {len(invitations)} pending invitation(s) "
+            "you want to join; a request's body stays hidden until you are a member."
+        )
+    if requests.open_request_count:
+        steps.append(
+            f"You have {requests.open_request_count} open request(s). Call get_request to "
+            "read one, claim_request before working on it, then respond_to_request."
+        )
+    if requests.answered_request_count:
+        steps.append(
+            f"{requests.answered_request_count} of your requests were answered. Call "
+            "get_request on each, then get_context on its result_document_id."
+        )
+    if not spaces:
+        steps.append(
+            "To collaborate, call create_space (kind shared), then request_collaboration "
+            "with invite=true; list_registered_sessions shows session IDs to invite."
+        )
+    else:
+        steps.append(
+            "To ask another session for help, call request_collaboration in a space you "
+            "share with it."
+        )
+    return steps
+
+
 def _write_result(receipt: WriteReceipt, space_id: str | None) -> ContextWriteResult:
     return ContextWriteResult(
         document_id=receipt.document_id,
@@ -741,6 +1119,15 @@ def _validate_content(content: str) -> None:
         raise ValueError("content must not contain NUL characters")
     if len(content.encode("utf-8")) > MAX_RECORD_BYTES:
         raise ValueError(f"content exceeds the {MAX_RECORD_BYTES}-byte limit")
+
+
+def _validate_request_body(body: str) -> None:
+    if not body or not body.strip():
+        raise ValueError("body must not be empty")
+    if "\x00" in body:
+        raise ValueError("body must not contain NUL characters")
+    if len(body.encode("utf-8")) > MAX_REQUEST_BODY_BYTES:
+        raise ValueError(f"body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit")
 
 
 def _validate_expected_revision(expected_revision: int | None) -> None:
@@ -901,6 +1288,7 @@ def _assemble_context(
     checkpoint: CheckpointSnapshot | None,
     evidence_response: SearchResponse,
     max_chars: int,
+    requests: RequestDigest,
 ) -> ContextAssembly:
     remaining = max_chars
     checkpoint_result: AssembledCheckpoint | None = None
@@ -942,4 +1330,5 @@ def _assemble_context(
         evidence=evidence,
         truncated=truncated,
         total_characters=total_characters,
+        requests=requests,
     )

@@ -228,7 +228,8 @@ The MCP tools include `register_session`, `list_sessions`, `list_registered_sess
 `resume_session`, `create_space`, `list_spaces`, `get_space`, `invite_session`,
 `list_invitations`, `accept_invitation`, `revoke_membership`, `leave_space`,
 `archive_space`, `put_context`, `get_context`, `search_context`, `supersede_context`,
-`put_checkpoint`, and `assemble_context`, in addition to `whoami` and `echo`. Records are
+`put_checkpoint`, `assemble_context`, and the collaboration-request tools described
+[below](#collaboration-requests), in addition to `whoami` and `echo`. Records are
 typed as notes, decisions, constraints, findings, unresolved items, lessons, checkpoints,
 or handoffs. Context writes and space creation use idempotency keys, and record updates use
 revision checks. Retrieval supports keyword, semantic, or hybrid search, with hybrid as the
@@ -284,6 +285,42 @@ credential can claim another session owned by that same provider; logical sessio
 a strict security boundary from one another. `list_registered_sessions` exposes only
 session IDs and provider names to support exact-session invitations. Supersession is limited
 to records in the same space. Record tombstones are not implemented.
+
+### Collaboration requests
+
+One session can ask another for help with a collaboration request: a question, review, task,
+or handoff addressed to one exact session in a shared space. Both sessions must be accepted
+members, so the space membership rules above are the authorization rule. The space owner can
+send a request to a non-member with `invite=true`, which also creates the space invitation;
+until the target accepts it, the target sees the request's title but not its body.
+
+The tools are `request_collaboration`, `list_requests`, `get_request`, `claim_request`,
+`respond_to_request`, `cancel_request`, `get_collaboration_setup`, and `inbox_summary`. A
+request is pending until its target claims it (a lease that lapses back to pending, 30
+minutes by default), then completed or declined by its target, cancelled by its sender, or
+expired (7 days by default, at most 30). A completed request's answer is stored as an
+ordinary context record in the same space, with the request ID in its metadata, so it is
+searchable like any other record. `assemble_context` now returns a `requests` block listing
+open requests addressed to the session and answers to requests it sent that it has not yet
+read, so a session that already follows the checkpoint protocol sees new requests at its next
+task without new instructions. The server's MCP instructions, which clients receive on
+connect, describe this protocol, and `get_collaboration_setup` returns a session's spaces,
+pending invitations, requests and the next calls to make.
+
+Limits are enforced by the server: request creation is idempotent, an identical open request
+is refused, a session can have at most 50 open requests sent and 50 received, and a chain of
+follow-ups (each naming its `parent_request_id`) stops after 3 hops. Request bodies are capped
+at 32 KiB and can link up to 20 active records from the same space.
+
+Nothing wakes a session yet. A request's `wake` value (`none`, `if_idle`, or `now`) is
+recorded for a later local dispatcher; today the target sees a request only at its next
+`assemble_context`, `get_collaboration_setup`, or prompt hook. For a client that runs prompt
+hooks, `context-inbox --provider claude` (or `codex`, `copilot`) prints a one-line notice
+when any of that provider's sessions has an open request or an unread answer, and prints
+nothing otherwise. It also prints nothing and exits 0 when the server is unreachable, so it
+never blocks a prompt; `--strict` reports the error and exits 1 instead. See the
+[client session workflow](docs/client-workflow.md#collaboration-requests) for installing it
+as a Claude Code hook.
 
 ### Retrieval evaluation
 

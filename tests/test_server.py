@@ -1,5 +1,6 @@
 import hashlib
 from collections.abc import Sequence
+from pathlib import Path
 
 import httpx
 import pytest
@@ -83,6 +84,14 @@ async def test_authenticated_streamable_http_tools() -> None:
         "supersede_context",
         "put_checkpoint",
         "assemble_context",
+        "get_collaboration_setup",
+        "request_collaboration",
+        "list_requests",
+        "get_request",
+        "claim_request",
+        "respond_to_request",
+        "cancel_request",
+        "inbox_summary",
     }
     read_only_tools = {
         "whoami",
@@ -95,6 +104,8 @@ async def test_authenticated_streamable_http_tools() -> None:
         "get_context",
         "search_context",
         "assemble_context",
+        "list_requests",
+        "inbox_summary",
     }
     assert all(
         tools[name].annotations is not None
@@ -550,3 +561,145 @@ async def test_oauth_discovery_uses_external_origin_for_hosted_claude() -> None:
     assert authorization.json()["code_challenge_methods_supported"] == ["S256"]
     assert registration.status_code == 201
     assert registration.json()["redirect_uris"] == ["https://claude.ai/api/mcp/auth_callback"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_collaboration_request_round_trip_and_instructions(
+    tmp_path: Path,
+) -> None:
+    codex_token = "codex-collab-test-token"
+    claude_token = "claude-collab-test-token"
+    app = create_app(
+        Settings(
+            credentials=(
+                ProviderCredential("codex", hashlib.sha256(codex_token.encode()).hexdigest()),
+                ProviderCredential("claude", hashlib.sha256(claude_token.encode()).hexdigest()),
+            ),
+            data_dir=tmp_path / "memory",
+        ),
+        embedder=FakeEmbedder(),
+    )
+
+    def transport_for(token: str) -> StreamableHttpTransport:
+        def httpx_client_factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+            follow_redirects: bool = True,
+        ) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8000",
+                headers=headers,
+                timeout=timeout,
+                auth=auth,
+                follow_redirects=follow_redirects,
+            )
+
+        return StreamableHttpTransport(
+            "http://127.0.0.1:8000/mcp", auth=token, httpx_client_factory=httpx_client_factory
+        )
+
+    async with (
+        app.router.lifespan_context(app),
+        Client(transport_for(codex_token)) as codex,
+        Client(transport_for(claude_token)) as claude,
+    ):
+        assert codex.initialize_result is not None
+        instructions = codex.initialize_result.instructions or ""
+        assert "request_collaboration" in instructions
+        assert "not your user's" in instructions
+
+        asker = structured_data(
+            await codex.call_tool(
+                "register_session", {"label": "Asker", "idempotency_key": "asker-register"}
+            )
+        )
+        helper = structured_data(
+            await claude.call_tool(
+                "register_session", {"label": "Helper", "idempotency_key": "helper-register"}
+            )
+        )
+        space = structured_data(
+            await codex.call_tool(
+                "create_space",
+                {
+                    "session_id": asker["session_id"],
+                    "kind": "shared",
+                    "name": "Review",
+                    "idempotency_key": "create-review",
+                },
+            )
+        )
+        request = structured_data(
+            await codex.call_tool(
+                "request_collaboration",
+                {
+                    "session_id": asker["session_id"],
+                    "space_id": space["space_id"],
+                    "target_session_id": helper["session_id"],
+                    "kind": "question",
+                    "title": "Which port?",
+                    "body": "Which loopback port does the server use?",
+                    "idempotency_key": "ask-port",
+                    "invite": True,
+                },
+            )
+        )
+        assert request["status"] == "pending"
+        assert request["invitation_id"]
+
+        summary = structured_data(await claude.call_tool("inbox_summary", {}))
+        assert summary["result"] == [
+            {
+                "session_id": helper["session_id"],
+                "label": "Helper",
+                "open_requests": 1,
+                "answered_requests": 0,
+            }
+        ]
+        setup = structured_data(
+            await claude.call_tool(
+                "get_collaboration_setup", {"session_id": helper["session_id"]}
+            )
+        )
+        assert setup["pending_invitations"][0]["invitation_id"] == request["invitation_id"]
+        await claude.call_tool(
+            "accept_invitation",
+            {"session_id": helper["session_id"], "invitation_id": request["invitation_id"]},
+        )
+        answered = structured_data(
+            await claude.call_tool(
+                "respond_to_request",
+                {
+                    "session_id": helper["session_id"],
+                    "request_id": request["request_id"],
+                    "outcome": "completed",
+                    "response": "Port 8000 on 127.0.0.1.",
+                },
+            )
+        )
+        assert answered["status"] == "completed"
+
+        assembly = structured_data(
+            await codex.call_tool(
+                "assemble_context",
+                {"session_id": asker["session_id"], "task_id": "ports", "query": "port"},
+            )
+        )
+        assert assembly["requests"]["answered_request_count"] == 1
+        record = structured_data(
+            await codex.call_tool(
+                "get_context",
+                {
+                    "session_id": asker["session_id"],
+                    "document_id": answered["result_document_id"],
+                },
+            )
+        )
+        assert record["content"] == "Port 8000 on 127.0.0.1."
+        with pytest.raises(ToolError):
+            await codex.call_tool(
+                "claim_request",
+                {"session_id": asker["session_id"], "request_id": request["request_id"]},
+            )

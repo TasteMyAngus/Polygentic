@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 import stat
 import sys
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,29 +18,6 @@ from context_server.storage import (
     MemoryNotFoundError,
     MemoryStorageError,
 )
-
-
-def _require_symlinks(link: Path, target: Path) -> None:
-    """Point ``link`` at ``target``, or skip the calling test.
-
-    Windows permits symlink creation only for an account holding
-    SeCreateSymbolicLinkPrivilege, which Developer Mode or elevation grants.
-    ``Path.is_symlink()`` detects symlinks wherever they exist, so the two
-    symlink guards in ``storage`` are live code on Windows; guarding their
-    tests on the platform discarded that coverage for every Windows machine,
-    including one that can create them.
-
-    The attempt is made on the path the test will really use. A probe in the
-    system temp directory can land on a different filesystem from pytest's base
-    temp directory -- with ``--basetemp`` or a ``TMPDIR`` set for one and not
-    the other -- and then reports "available" for a path that cannot take a
-    symlink. Skipping from inside the test also keeps such a failure a skip
-    rather than a collection error for every test in this file.
-    """
-    try:
-        link.symlink_to(target)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"cannot create a symbolic link at {link}: {exc}")
 
 
 class BackupEmbedder:
@@ -81,9 +60,15 @@ async def test_consistent_backup_restores_records_and_search_indexes(tmp_path: P
     if os.name == "posix":
         assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
     restored_dir = tmp_path / "restored"
-    assert MemoryDatabase.restore_from_backup(backup_path, restored_dir) == (
-        restored_dir / "context.sqlite3"
-    )
+    # SQLite creates the restored file at 0o644 less the umask. Under a umask
+    # of 0o077 it would already be 0o600, and the mode assertion below would
+    # pass with the restriction in restore_from_backup removed.
+    previous_umask = os.umask(0o022)
+    try:
+        restored_path = MemoryDatabase.restore_from_backup(backup_path, restored_dir)
+    finally:
+        os.umask(previous_umask)
+    assert restored_path == restored_dir / "context.sqlite3"
     if os.name == "posix":
         assert stat.S_IMODE((restored_dir / "context.sqlite3").stat().st_mode) == 0o600
 
@@ -229,7 +214,9 @@ async def test_backup_and_restore_cli_use_explicit_data_directories(
         restored.close()
 
 
-def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
+def test_backup_to_rejects_a_symlinked_destination(
+    tmp_path: Path, symlink_or_skip: Callable[[Path, Path], None]
+) -> None:
     """``backup_to``'s symlink guard, visibly covered or visibly skipped.
 
     This assertion used to sit inside a larger test behind an
@@ -244,7 +231,7 @@ def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
         if os.name == "posix":
             symlink_target.chmod(0o600)
         symlink = tmp_path / "backup-symlink.sqlite3"
-        _require_symlinks(symlink, symlink_target)
+        symlink_or_skip(symlink, symlink_target)
 
         with pytest.raises(MemoryStorageError, match="symbolic link"):
             database.backup_to(symlink)
@@ -252,7 +239,37 @@ def test_backup_to_rejects_a_symlinked_destination(tmp_path: Path) -> None:
         database.close()
 
 
-def test_restore_from_backup_rejects_a_symlinked_source(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not enforced on Windows")
+def test_backup_to_restricts_its_temporary_file_rather_than_trusting_its_creator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``backup_to`` must restrict the file itself, not rely on how it was made.
+
+    ``NamedTemporaryFile`` happens to create at 0o600, so the mode assertion in
+    the round-trip test holds with the restriction removed. Making the
+    temporary file permissive the moment it is created is what shows the
+    restriction is doing the work.
+    """
+    real_named_temporary_file = tempfile.NamedTemporaryFile
+
+    def permissive_named_temporary_file(*args: Any, **kwargs: Any) -> Any:
+        handle = real_named_temporary_file(*args, **kwargs)
+        os.chmod(handle.name, 0o644)
+        return handle
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", permissive_named_temporary_file)
+    database = MemoryDatabase(tmp_path / "source")
+    try:
+        backup_path = database.backup_to(tmp_path / "backup.sqlite3")
+    finally:
+        database.close()
+
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+
+
+def test_restore_from_backup_rejects_a_symlinked_source(
+    tmp_path: Path, symlink_or_skip: Callable[[Path, Path], None]
+) -> None:
     """The matching guard in ``restore_from_backup``.
 
     It runs before anything touches the destination directory, so the
@@ -262,7 +279,7 @@ def test_restore_from_backup_rejects_a_symlinked_source(tmp_path: Path) -> None:
     invalid_backup.write_bytes(b"not a SQLite database")
     os.chmod(invalid_backup, 0o600)
     invalid_symlink = tmp_path / "invalid-symlink.sqlite3"
-    _require_symlinks(invalid_symlink, invalid_backup)
+    symlink_or_skip(invalid_symlink, invalid_backup)
 
     with pytest.raises(MemoryStorageError, match="symbolic link"):
         MemoryDatabase.restore_from_backup(

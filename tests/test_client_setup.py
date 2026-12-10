@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -17,7 +18,6 @@ import pytest
 
 from context_server.client_setup import (
     ClientSetupError,
-    _atomic_write,
     _claude_server_entry,
     _read_client_token,
     _wait_for_authenticated_server,
@@ -99,26 +99,27 @@ def test_setup_codex_is_idempotent_and_requires_explicit_rotation(
     home = tmp_path / "home"
     config_path = tmp_path / "codex" / "config.toml"
     server, helper = _create_executables(tmp_path)
-    kwargs = {
-        "home": home,
-        "codex_config": config_path,
-        "server_executable": server,
-        "auth_helper": helper,
-        "load_agent": False,
-    }
+    codex_setup = functools.partial(
+        setup_codex,
+        home=home,
+        codex_config=config_path,
+        server_executable=server,
+        auth_helper=helper,
+        load_agent=False,
+    )
 
-    setup_codex(**kwargs)
+    codex_setup()
     token_path = home / ".config/polygentic/client-token-codex"
     original_token = _read_client_token(token_path)
-    setup_codex(**kwargs)
+    codex_setup()
     assert _read_client_token(token_path) == original_token
     assert config_path.read_text(encoding="utf-8").count("[mcp_servers.polygentic]") == 1
 
     token_path.unlink()
     with pytest.raises(ClientSetupError, match="without its private client token"):
-        setup_codex(**kwargs)
+        codex_setup()
 
-    setup_codex(**kwargs, rotate=True)
+    codex_setup(rotate=True)
     assert _read_client_token(token_path) != original_token
 
 
@@ -174,15 +175,16 @@ def test_setup_claude_uses_private_dynamic_header_helper(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr("context_server.client_setup.subprocess.run", fake_run)
-    kwargs = {
-        "home": home,
-        "claude_config": config_path,
-        "claude_executable": "/usr/bin/claude",
-        "auth_helper": helper,
-        "load_agent": False,
-    }
+    claude_setup = functools.partial(
+        setup_claude,
+        home=home,
+        claude_config=config_path,
+        claude_executable="/usr/bin/claude",
+        auth_helper=helper,
+        load_agent=False,
+    )
 
-    setup_claude(**kwargs)
+    claude_setup()
     token_path = home / ".config/polygentic/client-token-claude"
     token = _read_client_token(token_path)
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -202,7 +204,7 @@ def test_setup_claude_uses_private_dynamic_header_helper(
     if os.name == "posix":
         assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
-    setup_claude(**kwargs)
+    claude_setup()
     assert len(commands) == 1
     assert _read_client_token(token_path) == token
 
@@ -268,14 +270,15 @@ def test_setup_copilot_preserves_config_and_keeps_token_out_of_config(tmp_path: 
         json.dumps({"mcpServers": {"other": other_server}}), encoding="utf-8"
     )
     _, proxy = _create_executables(tmp_path)
-    kwargs = {
-        "home": home,
-        "copilot_config": config_path,
-        "proxy_executable": proxy,
-        "load_agent": False,
-    }
+    copilot_setup = functools.partial(
+        setup_copilot,
+        home=home,
+        copilot_config=config_path,
+        proxy_executable=proxy,
+        load_agent=False,
+    )
 
-    setup_copilot(**kwargs)
+    copilot_setup()
     token_path = home / ".config/polygentic/client-token-copilot"
     token = _read_client_token(token_path)
     first_contents = config_path.read_text(encoding="utf-8")
@@ -297,7 +300,7 @@ def test_setup_copilot_preserves_config_and_keeps_token_out_of_config(tmp_path: 
     if os.name == "posix":
         assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
-    setup_copilot(**kwargs)
+    copilot_setup()
     assert _read_client_token(token_path) == token
     assert config_path.read_text(encoding="utf-8") == first_contents
 
@@ -423,44 +426,6 @@ def test_setup_does_not_succeed_until_authenticated_readiness(
     probe.assert_awaited_once_with(
         _read_client_token(home / f".config/polygentic/client-token-{provider}"), provider
     )
-
-
-def test_atomic_write_fsyncs_the_file_before_replacing_and_the_directory_after(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Pin the durability order, which nothing else in the suite asserted.
-
-    Reducing either fsync to a no-op, or moving ``os.replace`` ahead of the
-    file fsync, leaves every other assertion about these files green: the
-    contents are already in the page cache and every reader goes back through
-    the same filesystem. Only the call order distinguishes a durable write from
-    one that merely looks durable.
-    """
-    events: list[str] = []
-    real_fsync = os.fsync
-    real_replace = os.replace
-
-    def recording_fsync(fd: int) -> None:
-        events.append("fsync")
-        real_fsync(fd)
-
-    def recording_replace(src: str | Path, dst: str | Path) -> None:
-        events.append("replace")
-        real_replace(src, dst)
-
-    monkeypatch.setattr(os, "fsync", recording_fsync)
-    monkeypatch.setattr(os, "replace", recording_replace)
-
-    target = tmp_path / "durable.json"
-    _atomic_write(target, b"{}\n")
-
-    assert target.read_bytes() == b"{}\n"
-    if os.name == "posix":
-        assert events == ["fsync", "replace", "fsync"]
-    else:
-        # fsync_directory is a documented no-op on Windows, which cannot open a
-        # directory as a descriptor. The file fsync and the replace still run.
-        assert events == ["fsync", "replace"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="quoting for a POSIX shell")

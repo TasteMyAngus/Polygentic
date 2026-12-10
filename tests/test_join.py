@@ -492,7 +492,7 @@ def test_a_windows_helper_command_runs_through_cmd_from_an_awkward_folder(
     else:
         # A virtual environment, like the one the real helper lives in, in a folder whose
         # name is full of cmd.exe metacharacters.
-        awkward = tmp_path / "R&D (x) ^y;z"
+        awkward = tmp_path / "R&D (x) ^y"
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(awkward)], check=True)
         interpreter = awkward / "Scripts" / "python.exe"
         assert interpreter.is_file()

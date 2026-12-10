@@ -38,8 +38,10 @@ them cancelled. The type check runs on every job because `mypy` resolves `sys.pl
 the host it runs on, so a single-platform run leaves the other platforms' branches
 unchecked.
 
-Automated client setup is macOS-only. `context-setup` installs a launchd LaunchAgent and
-refuses to run anywhere else; there is no systemd or Windows service equivalent yet. On
+Automated client setup for the hub is macOS-only. `context-setup` installs a launchd
+LaunchAgent and refuses to run anywhere else; there is no systemd or Windows service
+equivalent yet. `context-setup join`, which connects a client on another machine to a hub
+(see [Other machines](#other-machines)), runs on all three. On
 Linux and Windows, configure an MCP client against the running server by hand, using the
 credentials procedure below.
 
@@ -395,10 +397,33 @@ provider space is shared by that provider's sessions on every machine, so only t
 sessions can write to it or supersede records in it; other machines write to their session
 spaces and to shared spaces.
 
-Client setup on the other machine (`context-setup join`) is not built yet; the
-[cross-machine design](https://claude.ai/artifact/HFxX331euHwnCGoZPU7mXm) plans it with the
-Tailscale setup in its second phase. Do not forward the remote port with Tailscale Funnel or
-any other public route.
+On the other machine, with this project installed and the machine on the same private
+network as the hub, connect Claude Code or Codex (`.venv\Scripts\` in place of `.venv/bin/`
+on Windows). `join` asks for the code, which keeps it out of shell history and the process
+list; `--code` also works for scripts:
+
+```sh
+.venv/bin/context-setup join claude --server https://hub-name.your-tailnet.ts.net
+.venv/bin/context-setup join codex --server https://hub-name.your-tailnet.ts.net
+```
+
+`join` works on macOS, Linux and Windows and starts no service. It checks the client's
+configuration and the helper first, so a conflicting `polygentic` entry is reported before the
+code is spent. It then redeems the code, writes the token to
+`~/.config/polygentic/remote-token-<provider>` (owner-only on macOS and Linux; on Windows the
+profile's ACLs protect it) and the hub's address to `remote-server.json`, checks that `whoami`
+answers with this provider and machine, and adds a user-scoped `polygentic` server pointing at
+`https://<hub>/mcp`. The client gets the token from `context-remote-auth-headers`, so it never
+appears in the client's configuration. If anything fails after the code is spent, or the code
+was for the other client, the token is kept: run the same command again, and `join` finishes
+with the saved token instead of asking for a code. The hub's address must be HTTPS; a machine
+joins one hub. Each provider needs its own code.
+
+On Windows, Claude Code runs the header helper through `cmd.exe`, so `join` refuses to set it
+up from a folder whose path contains `"`, `%`, `!`, `` ` `` or `$`; install the project
+somewhere else in that case. See the
+[cross-machine design](https://claude.ai/artifact/HFxX331euHwnCGoZPU7mXm) for the Tailscale
+side. Do not forward the remote port with Tailscale Funnel or any other public route.
 
 ### Control center (watch-only)
 
